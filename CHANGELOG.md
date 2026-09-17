@@ -100,6 +100,10 @@ Durable agents ship for testing only. They are opt-in, pin `@earendil-works/pi-d
 ### Fixed
 - Collapse all tool calls by default in the agent view, including search and custom tools. Keep the `l` log expansion toggle.
 
+### Added
+- Add a persistent exact model-and-effort allowlist for session override proposals while preserving global favorites as defaults.
+- Add confirmation-gated, complete session tier mappings that survive reload, lock until user reset, and fail closed for future or queued launches.
+
 ## [2.4.2] - 2026-09-16
 
 ### Fixed

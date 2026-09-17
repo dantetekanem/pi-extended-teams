@@ -4,7 +4,7 @@ import os from "node:os";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { Key, visibleWidth } from "@mariozechner/pi-tui";
-import { globalSettingsPath, LEGACY_FAVORITE_MODEL_SLOT_ALIASES, projectSettingsPath } from "../src/utils/settings";
+import { FAVORITE_MODEL_SLOTS, globalSettingsPath, LEGACY_FAVORITE_MODEL_SLOT_ALIASES, projectSettingsPath } from "../src/utils/settings";
 
 type RegisteredTool = {
   name: string;
@@ -17,11 +17,12 @@ function makeCtx(cwd: string, sessionId = "test-session") {
   return {
     cwd,
     mode: "tui",
-    sessionManager: { getSessionId: vi.fn(() => sessionId) },
+    sessionManager: { getSessionId: vi.fn(() => sessionId), getEntries: vi.fn(() => []) },
     model: { provider: "provider", id: "model" },
+    thinkingLevel: "xhigh",
     modelRegistry: {
-      getAvailable: vi.fn(async () => [{ provider: "provider", id: "model" }]),
-      find: vi.fn(() => ({ provider: "provider", id: "model" })),
+      getAvailable: vi.fn(async (): Promise<any[]> => [{ provider: "provider", id: "model", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } }]),
+      find: vi.fn((_provider: string, _model: string): any => ({ provider: "provider", id: "model", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } })),
     },
     ui: {
       notify: vi.fn(),
@@ -233,7 +234,7 @@ function writeFavoriteLevels(root: string, settings: Record<string, unknown> = {
   fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
   fs.writeFileSync(settingsPath, JSON.stringify({
     ...settings,
-    favoriteModels: {
+    favoriteModels: settings.favoriteModels ?? {
       "read-collect": { model: "provider/model", thinking: "low" },
       "read-review": { model: "provider/model", thinking: "high" },
       "read-critical": { model: "provider/model", thinking: "xhigh" },
@@ -241,6 +242,18 @@ function writeFavoriteLevels(root: string, settings: Record<string, unknown> = {
       "write-critical": { model: "provider/model", thinking: "xhigh" },
     },
   }));
+}
+
+function lockedSessionModelPolicy(model = "provider/override", thinking = "high") {
+  return {
+    type: "custom",
+    customType: "pi-extended-teams-session-model-policy-v1",
+    data: {
+      version: 1,
+      action: "set",
+      mapping: Object.fromEntries(FAVORITE_MODEL_SLOTS.map(slot => [slot, { model, thinking }])),
+    },
+  };
 }
 
 describe("extension integration", () => {
@@ -258,6 +271,14 @@ describe("extension integration", () => {
     finally { setup.restoreEnv(); }
   });
 
+  it.each([false, true])("registers session model controls only for the lead (teammate=%s)", async isTeammate => {
+    const setup = await setupExtension(isTeammate ? { PI_AGENT_NAME: "reader", PI_TEAM_NAME: "team" } : {});
+    try {
+      expect(setup.tools.has("set_session_agent_models")).toBe(!isTeammate);
+      expect(setup.commands.has("agents-session-models")).toBe(!isTeammate);
+    } finally { setup.restoreEnv(); }
+  });
+
   it("registers the small public tool surface without legacy management commands", async () => {
     const setup = await setupExtension();
     try {
@@ -271,6 +292,7 @@ describe("extension integration", () => {
         "release_file",
         "report_and_exit",
         "send_message",
+        "set_session_agent_models",
         "spawn_agent",
         "spawn_swarm_agents",
         "stop_teammate",
@@ -280,6 +302,7 @@ describe("extension integration", () => {
       expect(setup.commands.has("agents-favorite-models")).toBe(true);
       expect(setup.commands.has("agents-extensions")).toBe(true);
       expect(setup.commands.has("pi-extended-teams-onboard")).toBe(true);
+      expect(setup.commands.has("agents-session-models")).toBe(true);
       expect(setup.pi.registerShortcut).toHaveBeenCalledWith(Key.alt("tab"), expect.objectContaining({ handler: expect.any(Function) }));
       expect(setup.tools.has("team_create")).toBe(false);
       expect(setup.tools.has("ensure_team")).toBe(false);
@@ -289,6 +312,160 @@ describe("extension integration", () => {
     } finally {
       setup.restoreEnv();
     }
+  });
+
+
+  it("re-resolves a persisted session mapping for queued helpers and rejects a revoked lock", async () => {
+    const setup = await setupExtension();
+    try {
+      const entries = [lockedSessionModelPolicy()];
+      writeFavoriteLevels(setup.root, { allowedModelChoices: [{ model: "provider/override", thinking: "high" }] });
+      const ctx = {
+        ...makeCtx(setup.root, "queued-policy-session"),
+        sessionManager: { getSessionId: vi.fn(() => "queued-policy-session"), getEntries: vi.fn(() => entries) },
+      };
+      ctx.modelRegistry.getAvailable.mockResolvedValue([
+        { provider: "provider", id: "model", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } },
+        { provider: "provider", id: "override", reasoning: true },
+      ]);
+      ctx.modelRegistry.find.mockImplementation((provider: string, model: string) => provider === "provider" && model === "override"
+        ? { provider, id: model, reasoning: true }
+        : { provider, id: model, reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } });
+      for (const handler of setup.eventHandlers.get("session_start") ?? []) await handler({}, ctx);
+      await setup.tools.get("spawn_agent")!.execute("writer", {
+        name: "writer", prompt: "Own the parent task", cwd: setup.root, model_slot: "write-critical",
+      }, new AbortController().signal, undefined, ctx);
+
+      const queue = await import("../src/utils/read-helper-queue.js");
+      await queue.enqueueReadHelperRequest("session-queued-policy-session", {
+        requester: "writer", name: "mapped-helper", prompt: "Inspect one source", cwd: setup.root, modelSlot: "read-review",
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(setup.readAgentMock.runReadAgentInProcess.mock.calls.at(-1)?.[1]).toMatchObject({
+        name: "mapped-helper", model: "provider/override", thinking: "high", modelSlot: "read-review",
+      });
+
+      writeFavoriteLevels(setup.root);
+      await queue.enqueueReadHelperRequest("session-queued-policy-session", {
+        requester: "writer", name: "revoked-helper", prompt: "Inspect another source", cwd: setup.root, modelSlot: "read-review",
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(setup.readAgentMock.runReadAgentInProcess).toHaveBeenCalledTimes(2);
+      const messaging = await import("../src/utils/messaging.js");
+      const messages = await messaging.readInbox("session-queued-policy-session", "team-lead", false, false);
+      expect(messages.at(-1)?.text).toContain("Session model mapping is no longer approved");
+    } finally { setup.restoreEnv(); }
+  });
+
+  it("uses the current lead pair for helpers when their intent tier has no favorite", async () => {
+    const setup = await setupExtension();
+    try {
+      writeFavoriteLevels(setup.root, { favoriteModels: {} });
+      const ctx = { ...makeCtx(setup.root, "helper-current-session"), thinkingLevel: "high" };
+      for (const handler of setup.eventHandlers.get("session_start") ?? []) await handler({}, ctx);
+      await setup.tools.get("spawn_agent")!.execute("writer", {
+        name: "writer", prompt: "Own the parent task", cwd: setup.root, model_slot: "write-critical",
+      }, new AbortController().signal, undefined, ctx);
+
+      const queue = await import("../src/utils/read-helper-queue.js");
+      await queue.enqueueReadHelperRequest("session-helper-current-session", {
+        requester: "writer", name: "current-helper", prompt: "Inspect one source", cwd: setup.root, modelSlot: "read-review",
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(setup.readAgentMock.runReadAgentInProcess.mock.calls.at(-1)?.[1]).toMatchObject({
+        name: "current-helper", model: "provider/model", thinking: "high", modelSlot: "read-review",
+      });
+    } finally { setup.restoreEnv(); }
+  });
+
+  it("re-resolves a persisted session mapping for prompt-build after reload", async () => {
+    const setup = await setupExtension();
+    try {
+      const entries = [lockedSessionModelPolicy()];
+      writeFavoriteLevels(setup.root, { allowedModelChoices: [{ model: "provider/override", thinking: "high" }] });
+      const ctx = {
+        ...makeCtx(setup.root, "prompt-policy-session"),
+        sessionManager: { getSessionId: vi.fn(() => "prompt-policy-session"), getEntries: vi.fn(() => entries) },
+      };
+      const mapOverride = (context: any) => context.modelRegistry.getAvailable.mockResolvedValue([
+        { provider: "provider", id: "override", reasoning: true },
+      ]);
+      mapOverride(ctx);
+      for (const handler of setup.eventHandlers.get("session_start") ?? []) await handler({}, ctx);
+      const startBeforeReload = setup.extensionEventHandlers.get("pi-prompt:prompt-build:start")?.[0];
+      await startBeforeReload!({ teamName: "prompt-policy-before", prompts: ["Build before reload"], cwd: setup.root, model_slot: "read-review" });
+      expect(setup.readAgentMock.runReadAgentInProcess.mock.calls.at(-1)?.[1]).toMatchObject({ model: "provider/override", thinking: "high" });
+
+      const reloaded = await setup.reloadFresh(ctx, () => {}, async () => {});
+      mapOverride(reloaded.ctx);
+      const startAfterReload = setup.extensionEventHandlers.get("pi-prompt:prompt-build:start")?.[0];
+      expect(startAfterReload).not.toBe(startBeforeReload);
+      await startAfterReload!({ teamName: "prompt-policy-after", prompts: ["Build after reload"], cwd: setup.root, model_slot: "read-review" });
+      expect(setup.readAgentMock.runReadAgentInProcess.mock.calls.at(-1)?.[1]).toMatchObject({ model: "provider/override", thinking: "high" });
+    } finally { setup.restoreEnv(); }
+  });
+
+
+  it("preserves global-favorite resolution without a session mapping and rejects an unsupported effort", async () => {
+    const setup = await setupExtension();
+    try {
+      writeFavoriteLevels(setup.root);
+      const ctx = makeCtx(setup.root, "prompt-global-policy-session");
+      for (const handler of setup.eventHandlers.get("session_start") ?? []) await handler({}, ctx);
+      const start = setup.extensionEventHandlers.get("pi-prompt:prompt-build:start")?.[0];
+      await start!({ teamName: "prompt-global", prompts: ["Use global favorite"], cwd: setup.root, model_slot: "read-review" });
+      expect(setup.readAgentMock.runReadAgentInProcess.mock.calls.at(-1)?.[1]).toMatchObject({ model: "provider/model", thinking: "high" });
+
+
+      await start!({ teamName: "prompt-direct-empty", prompts: ["Reject direct model"], cwd: setup.root, model_slot: "read-review", model: "" });
+      expect(setup.readAgentMock.runReadAgentInProcess).toHaveBeenCalledTimes(1);
+      expect(setup.pi.events.emit).toHaveBeenCalledWith("pi-prompt:prompt-build:error", expect.objectContaining({
+        error: expect.stringContaining("must use model_slot only"),
+      }));
+
+      ctx.modelRegistry.getAvailable.mockResolvedValue([{ provider: "provider", id: "model", reasoning: false }]);
+      await start!({ teamName: "prompt-unsupported", prompts: ["Do not fall back"], cwd: setup.root, model_slot: "read-review" });
+      expect(setup.readAgentMock.runReadAgentInProcess).toHaveBeenCalledTimes(1);
+      expect(setup.pi.events.emit).toHaveBeenCalledWith("pi-prompt:prompt-build:error", expect.objectContaining({
+        error: expect.stringContaining('thinking level "high" is not available for provider/model'),
+      }));
+    } finally { setup.restoreEnv(); }
+  });
+
+  it("uses the current lead pair for prompt-build when its intent tier has no favorite", async () => {
+    const setup = await setupExtension();
+    try {
+      writeFavoriteLevels(setup.root, { favoriteModels: {} });
+      const ctx = { ...makeCtx(setup.root, "prompt-current-session"), thinkingLevel: "high" };
+      for (const handler of setup.eventHandlers.get("session_start") ?? []) await handler({}, ctx);
+      const start = setup.extensionEventHandlers.get("pi-prompt:prompt-build:start")?.[0];
+
+      await start!({ teamName: "prompt-current", prompts: ["Use current lead"], cwd: setup.root, model_slot: "read-review" });
+
+      expect(setup.readAgentMock.runReadAgentInProcess.mock.calls.at(-1)?.[1]).toMatchObject({
+        model: "provider/model", thinking: "high", modelSlot: "read-review",
+      });
+    } finally { setup.restoreEnv(); }
+  });
+
+  it("fails prompt-build closed when its persisted session mapping is revoked", async () => {
+    const setup = await setupExtension();
+    try {
+      const entries = [lockedSessionModelPolicy()];
+      writeFavoriteLevels(setup.root);
+      const ctx = {
+        ...makeCtx(setup.root, "prompt-revoked-policy-session"),
+        sessionManager: { getSessionId: vi.fn(() => "prompt-revoked-policy-session"), getEntries: vi.fn(() => entries) },
+      };
+      for (const handler of setup.eventHandlers.get("session_start") ?? []) await handler({}, ctx);
+      const start = setup.extensionEventHandlers.get("pi-prompt:prompt-build:start")?.[0];
+      await start!({ teamName: "prompt-revoked", prompts: ["Do not launch"], cwd: setup.root, model_slot: "read-review" });
+      expect(setup.readAgentMock.runReadAgentInProcess).not.toHaveBeenCalled();
+      expect(setup.pi.events.emit).toHaveBeenCalledWith("pi-prompt:prompt-build:error", expect.objectContaining({
+        error: expect.stringContaining("Session model mapping is no longer approved"),
+      }));
+    } finally { setup.restoreEnv(); }
   });
 
   it("does not expose report_progress in the lead session", async () => {

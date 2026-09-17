@@ -13,10 +13,11 @@ function setupCommand() {
   const pi = { registerCommand: vi.fn((name: string, command: any) => commands.set(name, command)) };
   registerFavoriteModelsCommand(pi);
   const ctx = {
+    mode: "rpc",
     modelRegistry: {
       getAvailable: vi.fn(async (): Promise<any[]> => [{ provider: "provider", id: "model", reasoning: true }]),
     },
-    ui: { notify: vi.fn() },
+    ui: { notify: vi.fn() } as any,
   };
   return { commands, ctx, pi };
 }
@@ -471,5 +472,118 @@ describe("/agents-favorite-models", () => {
 
     expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("Unknown slot"), "warning");
     expect(fs.existsSync(globalSettingsPath(homeDir))).toBe(false);
+  });
+
+
+  it("adds and removes exact approved pairs while preserving distinct efforts", async () => {
+    const { commands, ctx } = setupCommand();
+    const command = commands.get("agents-favorite-models");
+
+    await command.handler("allowed add provider/model high", ctx);
+    await command.handler("allowed add provider/model medium", ctx);
+    await command.handler("allowed add provider/model high", ctx);
+
+    let raw = JSON.parse(fs.readFileSync(globalSettingsPath(homeDir), "utf-8"));
+    expect(raw.allowedModelChoices).toEqual([
+      { model: "provider/model", thinking: "high" },
+      { model: "provider/model", thinking: "medium" },
+    ]);
+    expect(ctx.ui.notify).toHaveBeenLastCalledWith("provider/model · high is already approved.", "info");
+
+    ctx.modelRegistry.getAvailable.mockResolvedValue([]);
+
+    await command.handler("allowed remove provider/model high", ctx);
+    raw = JSON.parse(fs.readFileSync(globalSettingsPath(homeDir), "utf-8"));
+    expect(raw.allowedModelChoices).toEqual([{ model: "provider/model", thinking: "medium" }]);
+  });
+
+  it("clears approved pairs only after confirmation", async () => {
+    const { commands, ctx } = setupCommand();
+    const command = commands.get("agents-favorite-models");
+    ctx.ui.confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    await command.handler("allowed add provider/model high", ctx);
+
+    await command.handler("allowed clear", ctx);
+    expect(JSON.parse(fs.readFileSync(globalSettingsPath(homeDir), "utf-8")).allowedModelChoices).toEqual([{ model: "provider/model", thinking: "high" }]);
+    expect(ctx.ui.notify).toHaveBeenLastCalledWith("Kept approved model/effort pairs.", "info");
+
+    await command.handler("allowed clear", ctx);
+    expect(JSON.parse(fs.readFileSync(globalSettingsPath(homeDir), "utf-8")).allowedModelChoices).toEqual([]);
+    expect(ctx.ui.notify).toHaveBeenLastCalledWith("Cleared all approved model/effort pairs.", "info");
+  });
+
+  it("rejects unavailable models and unsupported approved efforts without writing", async () => {
+    const { commands, ctx } = setupCommand();
+    const command = commands.get("agents-favorite-models");
+
+    await command.handler("allowed add other/model high", ctx);
+    expect(ctx.ui.notify).toHaveBeenLastCalledWith('Model "other/model" is not available in this Pi session.', "warning");
+
+    await command.handler("allowed add provider/model max", ctx);
+    expect(ctx.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining('Thinking level "max" is not available for provider/model'), "warning");
+    expect(fs.existsSync(globalSettingsPath(homeDir))).toBe(false);
+  });
+
+
+  it("allows only off effort for a non-reasoning model", async () => {
+    const { commands, ctx } = setupCommand();
+    ctx.modelRegistry.getAvailable.mockResolvedValue([{ provider: "provider", id: "plain", reasoning: false }]);
+    const command = commands.get("agents-favorite-models");
+
+    await command.handler("allowed add provider/plain off", ctx);
+    expect(JSON.parse(fs.readFileSync(globalSettingsPath(homeDir), "utf-8")).allowedModelChoices).toEqual([
+      { model: "provider/plain", thinking: "off" },
+    ]);
+
+    await command.handler("allowed add provider/plain low", ctx);
+    expect(ctx.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining('Thinking level "low" is not available'), "warning");
+  });
+
+
+  it("shows approved pairs without opening the picker outside TUI mode", async () => {
+    const { commands, ctx } = setupCommand();
+    ctx.mode = "rpc";
+    ctx.ui.select = vi.fn();
+
+    await commands.get("agents-favorite-models").handler("allowed", ctx);
+
+    expect(ctx.ui.select).not.toHaveBeenCalled();
+    expect(ctx.ui.notify).toHaveBeenCalledWith("Approved model/effort pairs:\n(none)", "info");
+  });
+
+  it("filters scoped models by substring and toggles only supported efforts", async () => {
+    const { commands, ctx } = setupCommand();
+    ctx.modelRegistry.getAvailable.mockResolvedValue([
+      { provider: "other", id: "alpha", reasoning: true },
+      { provider: "provider", id: "model", reasoning: true },
+    ]);
+    const command = commands.get("agents-favorite-models");
+    await command.handler("allowed add provider/model high", ctx);
+    let rendered = "";
+    let noMatch = "";
+    ctx.ui.custom = vi.fn(async (factory: any) => new Promise((resolve) => {
+      const component = factory({ requestRender: vi.fn() }, testTheme(), {}, resolve);
+      for (const key of "delx") component.handleInput(key);
+      noMatch = component.render(120).join("\n");
+      component.handleInput("\x7f");
+      rendered = component.render(120).join("\n");
+      component.handleInput("\r");
+    }));
+    ctx.ui.select = vi.fn(async (_prompt: string, options: string[]) => {
+      expect(options).not.toContain("max");
+      return "high";
+    });
+    ctx.ui.confirm = vi.fn().mockResolvedValue(false);
+    ctx.mode = "tui";
+
+    await command.handler("allowed", ctx);
+
+    expect(rendered).toContain("Approved model/effort pairs:\nprovider/model · high");
+    expect(noMatch).toContain("No scoped models match the filter.");
+    expect(rendered).toContain("Filter: del");
+    expect(rendered).not.toContain("other/alpha");
+    expect(rendered).toContain("→ provider/model");
+    expect(ctx.ui.notify).toHaveBeenLastCalledWith("Removed provider/model · high.", "info");
+    expect(JSON.parse(fs.readFileSync(globalSettingsPath(homeDir), "utf-8")).allowedModelChoices).toEqual([]);
   });
 });

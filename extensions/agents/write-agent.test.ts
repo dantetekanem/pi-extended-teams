@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Member } from "../../src/utils/models";
+import * as writeQueue from "../../src/utils/write-queue";
 
 const mocks = vi.hoisted(() => ({
   addMember: vi.fn(async (_teamName: string, member: Member) => { member.lifecycleRunId = "writer-run"; }),
@@ -54,16 +55,20 @@ const mocks = vi.hoisted(() => ({
     slot: "writing-hard",
     config: { model: "provider/model", thinking: "xhigh" },
   },
+  allowedModelChoices: [] as Array<{ model: string; thinking: string }>,
 }));
 
 vi.mock("../../src/utils/settings", () => ({
   loadSettings: vi.fn(() => ({
     debug: { enabled: false },
     agentSessions: { showInResume: mocks.showInResume },
+    allowedModelChoices: mocks.allowedModelChoices,
+    writeAgents: { maxConcurrent: 1 },
   })),
   requireFavoriteModelLevel: vi.fn(() => mocks.favoriteLevel),
   requireConfiguredFavoriteModel: vi.fn(() => mocks.configuredFavorite),
-  normalizeFavoriteModelSlot: vi.fn((slot: string) => slot === "write-patch" ? slot : null),
+  FAVORITE_MODEL_SLOTS: ["read-collect", "read-review", "read-analyze", "read-critical", "write-patch", "write-feature", "write-system", "write-critical"],
+  normalizeFavoriteModelSlot: vi.fn((slot: string) => slot === "writing-hard" ? "write-system" : ["read-collect", "read-review", "read-analyze", "read-critical", "write-patch", "write-feature", "write-system", "write-critical"].includes(slot) ? slot : null),
   roleForFavoriteModelSlot: vi.fn((slot: string) => slot.startsWith("read-") ? "read" : "write"),
 }));
 vi.mock("../../src/utils/teams", () => ({
@@ -108,6 +113,22 @@ vi.mock("../../src/utils/lifecycle-tombstone", () => ({
 }));
 
 import { createWriteAgentRuntime } from "./write-agent";
+import * as settings from "../../src/utils/settings";
+
+function sessionPolicyEntries(pair: { model: string; thinking: string }) {
+  return [{
+    type: "custom",
+    customType: "pi-extended-teams-session-model-policy-v1",
+    data: {
+      version: 1,
+      action: "set",
+      mapping: Object.fromEntries([
+        "read-collect", "read-review", "read-analyze", "read-critical",
+        "write-patch", "write-feature", "write-system", "write-critical",
+      ].map(slot => [slot, pair])),
+    },
+  }];
+}
 
 function writer(): Member {
   return {
@@ -144,8 +165,91 @@ describe("legacy tmux writer resource plan", () => {
       slot: "writing-hard",
       config: { model: "provider/model", thinking: "xhigh" },
     };
+    mocks.allowedModelChoices = [];
   });
 
+  it("uses the locked session pair instead of the global favorite", async () => {
+    const pair = { model: "session/model", thinking: "low" };
+    mocks.allowedModelChoices = [pair];
+    const terminal = { spawn: vi.fn(() => "%writer") };
+    const runtime = createWriteAgentRuntime({
+      terminal,
+      getSessionContext: () => ({
+        sessionManager: { getEntries: () => sessionPolicyEntries(pair) },
+        modelRegistry: { getAvailable: vi.fn(() => [{ provider: "session", id: "model", reasoning: true }]) },
+      }),
+      createResourcePlan: async () => ({ selectionMode: "explicit", extensionPaths: [], selfExtensionPath: "self.ts", extensions: [], diagnostics: [], skills: "all", trust: { cwd: "/trusted/project", projectTrusted: true } }),
+    });
+
+    await runtime.startWriteAgent("team", { ...writer(), model: pair.model, thinking: pair.thinking as any, modelSlot: "write-patch" }, "implement");
+    expect(mocks.buildCommand).toHaveBeenCalledWith("pi", pair.model, pair.thinking, [], true, "self.ts", "/private/team/writer/writer-run");
+  });
+
+  it("rejects a direct pair mismatch against the locked session mapping", async () => {
+    const pair = { model: "session/model", thinking: "low" };
+    mocks.allowedModelChoices = [pair];
+    const runtime = createWriteAgentRuntime({
+      terminal: { spawn: vi.fn() },
+      getSessionContext: () => ({ sessionManager: { getEntries: () => sessionPolicyEntries(pair) }, modelRegistry: { getAvailable: vi.fn() } }),
+    });
+    await expect(runtime.startWriteAgent("team", writer(), "implement")).rejects.toThrow(/direct model\/thinking overrides/i);
+  });
+
+  it.each([
+    ["revoked", [], [{ provider: "session", id: "model", reasoning: true }], /no longer approved/i],
+    ["unavailable", [{ model: "session/model", thinking: "low" }], [], /not available in this Pi session/i],
+    ["unsupported", [{ model: "session/model", thinking: "low" }], [{ provider: "session", id: "model", reasoning: false }], /Thinking level "low" is not available/i],
+  ])("fails closed for a %s locked writer mapping", async (_label, allowed, available, expected) => {
+    const pair = { model: "session/model", thinking: "low" };
+    mocks.allowedModelChoices = allowed;
+    const terminal = { spawn: vi.fn() };
+    const runtime = createWriteAgentRuntime({
+      terminal,
+      getSessionContext: () => ({ sessionManager: { getEntries: () => sessionPolicyEntries(pair) }, modelRegistry: { getAvailable: vi.fn(async () => available) } }),
+      createResourcePlan: async () => ({ selectionMode: "explicit", extensionPaths: [], selfExtensionPath: "self.ts", extensions: [], diagnostics: [], skills: "all", trust: { cwd: "/trusted/project", projectTrusted: true } }),
+    });
+    await expect(runtime.startWriteAgent("team", { ...writer(), model: pair.model, thinking: pair.thinking as any, modelSlot: "write-patch" }, "implement")).rejects.toThrow(expected);
+    expect(terminal.spawn).not.toHaveBeenCalled();
+  });
+
+  it("re-resolves a queued writer from the current locked session mapping immediately before launch", async () => {
+    const pair = { model: "session/model", thinking: "low" };
+    mocks.allowedModelChoices = [pair];
+    const queued = { id: "queued", name: "queued-writer", prompt: "implement", cwd: "/trusted/project", modelSlot: "write-patch" as const, requestedAt: 1 };
+    vi.spyOn(writeQueue, "withWriteQueueCapacityLock").mockImplementation(async (_team, fn) => fn());
+    vi.spyOn(writeQueue, "listWriteQueue").mockResolvedValueOnce([queued]).mockResolvedValueOnce([]);
+    vi.spyOn(writeQueue, "cancelQueuedWriteSpawn").mockResolvedValue(queued);
+    const toMember = vi.spyOn(writeQueue, "queuedWriteSpawnToMember");
+    const runtime = createWriteAgentRuntime({
+      terminal: { spawn: vi.fn(() => "%queued") },
+      getSessionContext: () => ({
+        sessionManager: { getEntries: () => sessionPolicyEntries(pair) },
+        modelRegistry: { getAvailable: vi.fn(async () => [{ provider: "session", id: "model", reasoning: true }]) },
+      }),
+      createResourcePlan: async () => ({ selectionMode: "explicit", extensionPaths: [], selfExtensionPath: "self.ts", extensions: [], diagnostics: [], skills: "all", trust: { cwd: "/trusted/project", projectTrusted: true } }),
+    });
+
+    await runtime.drainWriteQueue("team");
+    expect(toMember).toHaveBeenCalledWith("team", queued, expect.objectContaining(pair));
+    expect(mocks.buildCommand).toHaveBeenCalledWith("pi", pair.model, pair.thinking, [], true, "self.ts", "/private/team/queued-writer/writer-run");
+  });
+
+
+  it("cancels a queued writer when its locked mapping is revoked before launch", async () => {
+    const pair = { model: "session/model", thinking: "low" };
+    const queued = { id: "revoked", name: "queued-writer", prompt: "implement", cwd: "/trusted/project", modelSlot: "write-patch" as const, requestedAt: 1 };
+    vi.spyOn(writeQueue, "withWriteQueueCapacityLock").mockImplementation(async (_team, fn) => fn());
+    vi.spyOn(writeQueue, "listWriteQueue").mockResolvedValueOnce([queued]).mockResolvedValueOnce([]);
+    const cancel = vi.spyOn(writeQueue, "cancelQueuedWriteSpawn").mockResolvedValue(queued);
+    const runtime = createWriteAgentRuntime({
+      terminal: { spawn: vi.fn() },
+      getSessionContext: () => ({ sessionManager: { getEntries: () => sessionPolicyEntries(pair) } }),
+    });
+
+    await runtime.drainWriteQueue("team");
+    expect(cancel).toHaveBeenCalledWith("team", "revoked");
+    expect(mocks.sendPlainMessage).toHaveBeenCalledWith("team", "system", "team-lead", expect.stringMatching(/no longer approved/i), "Queued writer queued-writer failed", "red");
+  });
   it.each(["checkpoint", "checkpointAssignment", "continueFrom", "continue_from"])("rejects legacy %s startup before preparing or admitting a process", async field => {
     const terminal = { spawn: vi.fn() };
     const createResourcePlan = vi.fn();
@@ -181,15 +285,59 @@ describe("legacy tmux writer resource plan", () => {
     );
   });
 
+
+  it("fails closed when the installed session-context callback is temporarily unavailable", async () => {
+    mocks.configuredFavorite = null as any;
+    const terminal = { spawn: vi.fn(() => "%writer") };
+    const runtime = createWriteAgentRuntime({
+      terminal,
+      getSessionContext: () => undefined,
+      createResourcePlan: vi.fn(),
+    });
+    const member = { ...writer(), modelSlot: "write-patch", model: "current/model", thinking: "high" as const };
+
+    await expect(runtime.startWriteAgent("team", member, "implement the task")).rejects.toThrow(
+      "current lead session context is unavailable",
+    );
+    expect(terminal.spawn).not.toHaveBeenCalled();
+  });
+
+  it("uses the current lead pair for an unconfigured tier when session context is available", async () => {
+    mocks.configuredFavorite = null as any;
+    vi.mocked(settings.requireConfiguredFavoriteModel).mockImplementationOnce(() => {
+      throw new Error("Favorite model slot is not configured");
+    });
+    const terminal = { spawn: vi.fn(() => "%writer") };
+    const runtime = createWriteAgentRuntime({
+      terminal,
+      getSessionContext: () => ({ model: { provider: "lead", id: "model" }, thinkingLevel: "high" }),
+      createResourcePlan: async () => ({
+        selectionMode: "explicit",
+        extensionPaths: [],
+        selfExtensionPath: "self.ts",
+        extensions: [],
+        diagnostics: [],
+        skills: "all",
+        trust: { cwd: "/trusted/project", projectTrusted: true },
+      }),
+    });
+    const member = { ...writer(), modelSlot: "write-patch", model: "lead/model", thinking: "high" as const };
+
+    try {
+      await expect(runtime.startWriteAgent("team", member, "implement the task")).resolves.toBe("%writer");
+      expect(mocks.buildCommand).toHaveBeenCalledWith(
+        "pi", "lead/model", "high", [], true, "self.ts", "/private/team/writer/writer-run",
+      );
+    } finally {
+      vi.mocked(settings.requireConfiguredFavoriteModel).mockReset().mockImplementation(() => mocks.configuredFavorite as any);
+    }
+  });
+
   it("uses canonical write-* intent-tier wording for read-tier validation failures", async () => {
-    mocks.configuredFavorite = {
-      slot: "read-review",
-      config: { model: "provider/model", thinking: "xhigh" },
-    };
     const runtime = createWriteAgentRuntime({ terminal: { spawn: vi.fn() } });
 
-    await expect(runtime.startWriteAgent("team", writer(), "implement the task")).rejects.toThrow(
-      "Write agent writer must use a write-* intent tier configured via /agents-favorite-models. Spawn agents by intent tier only."
+    await expect(runtime.startWriteAgent("team", { ...writer(), modelSlot: "read-review" as any }, "implement the task")).rejects.toThrow(
+      "Write agent writer must use a write-* intent tier. Spawn agents by intent tier only."
     );
   });
 

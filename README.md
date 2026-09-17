@@ -8,7 +8,7 @@ pi-extended-teams runs read and write agents inside Pi, with eight configurable 
 
 - Run readers and writers in parallel. One agent can trace a failure while another checks tests or works on a separate change. File claims help writers coordinate their edits.
 
-- Choose models by the work they will do. Eight tiers cover collection, review, analysis, critical reasoning, patches, features, system changes, and critical implementation. Each tier has its own model and thinking setting, with the lead's settings as the fallback.
+- Choose models by the work they will do. Eight tiers cover collection, review, analysis, critical reasoning, patches, features, system changes, and critical implementation. Global tier favorites remain the defaults. A persistent exact-pair allowlist controls which models and efforts a lead may propose for one locked session mapping. Unconfigured tiers use the lead's settings.
 
 - Run Claude Code, OpenCode, Amp, or Codex through optional global profiles. Bind a profile to a tier; the CLI controls its own model, effort, and permissions.
 
@@ -54,11 +54,23 @@ Run `/pi-extended-teams-onboard` for setup recommendations, then ask for what yo
 
 > Use separate agents to investigate the failure and check the test coverage. Bring their findings back together.
 
+## Choose agent models
+
+Configure your global tier favorites as usual. To let a lead propose a session-only mapping, allowlist its exact model-and-effort pairs:
+
+```text
+/agents-favorite-models allowed
+/agents-favorite-models allowed add <provider/model> <effort>
+/agents-favorite-models
+```
+
+The allowlist picker shows only models authenticated for the current Pi session and only effort levels each model supports. `allowed remove <provider/model> <effort>` removes one pair; `allowed clear` removes all pairs. A lead can propose a complete, session-only mapping with `set_session_agent_models`; Pi shows the full eight-tier diff and applies it only after your confirmation. That mapping is durable for the session and locked until you run `/agents-session-models clear`. See the [Agent reference](docs/reference.md#model-selection-policy) for precedence and failure behavior.
+
 ## External harnesses
 
 External runs require Herdr and an installed CLI. Ask your model to read [the external harness setup guide](docs/external-harnesses.md) to configure profiles in `~/.pi/agent/pi-extended-teams/settings.json`.
 
-Set `favoriteModels.<tier>.harness` to a profile name for automatic selection. Spawn calls select only `model_slot`; `harness` overrides are rejected. The existing picker displays the harness and its arguments. Unbound tiers stay native; missing external prerequisites fail without falling back to Pi.
+Set `favoriteModels.<tier>.harness` to a profile name for automatic selection. Spawn calls select only `model_slot`; `harness` overrides are rejected. The existing picker displays the harness and its arguments. Unbound tiers stay native; missing external prerequisites fail without falling back to Pi. A confirmed session mapping replaces a tier's harness binding: that tier runs natively with its session pair until you clear the mapping.
 
 External agents write private temporary report artifacts. Pi validates and saves the report before notifying the spawning owner; Herdr idle/done alone does not count as completion. Pi does not mirror external transcripts, tool activity, tokens, or cost. Assigned checks, automatic repair, checkpoints, and batch-report grouping remain native-only.
 

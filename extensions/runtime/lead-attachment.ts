@@ -11,6 +11,7 @@ import { registerFavoriteModelsCommand } from "../ui/favorite-models-command";
 import { registerExtensionsCommand } from "../ui/extensions-command";
 import { registerOnboardingCommand } from "../ui/onboarding-command";
 import { registerCheckpointsCommand } from "../ui/checkpoints-command";
+import { registerSessionModelPolicyTool, registerSessionModelsCommand } from "../tools/session-model-policy-tool";
 
 export interface TeamExecutionOwner extends ReloadOwner<TeamHostBinding> {
   host: ReturnType<typeof createTeamHost>;
@@ -70,6 +71,8 @@ export function registerLeadAttachment(pi: ExtensionAPI, createOwner: () => Team
   registerExtensionsCommand(pi);
   registerOnboardingCommand(pi);
   registerCheckpointsCommand(pi);
+  registerSessionModelPolicyTool(pi);
+  registerSessionModelsCommand(pi);
   pi.registerShortcut(Key.alt("tab"), {
     description: "Cycle active writer-agent tmux screens",
     handler: ctx => execution().host.shortcuts.get(Key.alt("tab"))?.handler(execution().host.snapshot(ctx)),

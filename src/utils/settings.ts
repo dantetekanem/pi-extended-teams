@@ -15,6 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { normalizeQualifiedModel } from "./model-resolution";
 import { THINKING_LEVEL_NAMES, type ThinkingLevelName } from "./thinking-levels";
+import { withLock } from "./lock";
 
 export { THINKING_LEVEL_NAMES, type ThinkingLevelName } from "./thinking-levels";
 
@@ -66,6 +67,12 @@ export interface FavoriteModelConfig {
   thinking: string | null;
   /** Select a global external profile; an empty string preserves an invalid binding. */
   harness?: string;
+}
+
+/** A user-approved exact model and thinking-level combination. */
+export interface AllowedModelChoice {
+  model: string;
+  thinking: ThinkingLevelName;
 }
 
 /** A named preset bundling a role with optional model/thinking overrides. */
@@ -149,6 +156,8 @@ export interface PiExtendedTeamsSettings {
   readHelpers: ReadHelpersConfig;
   roles: Record<AgentRole, RoleModelConfig>;
   favoriteModels: Partial<Record<FavoriteModelSlot, FavoriteModelConfig>>;
+  /** Exact model/thinking combinations a session lead may select. Global-only. */
+  allowedModelChoices?: AllowedModelChoice[];
   categories: Record<string, CategoryConfig>;
   extensions: ExtensionsConfig;
   agentSessions: AgentSessionsConfig;
@@ -171,6 +180,7 @@ export const DEFAULT_SETTINGS: PiExtendedTeamsSettings = {
     write: { model: null, thinking: null },
   },
   favoriteModels: {},
+  allowedModelChoices: [],
   categories: {},
   extensions: { allow: null, block: [] },
   agentSessions: { showInResume: false },
@@ -271,6 +281,26 @@ function normalizeThinking(value: unknown): string | null {
   return s && THINKING_LEVELS.has(s) ? s : null;
 }
 
+function allowedModelChoicesFromRaw(raw: unknown): AllowedModelChoice[] {
+  if (!Array.isArray(raw)) return [];
+
+  const choices: AllowedModelChoice[] = [];
+  const seen = new Set<string>();
+  for (const value of raw) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    const rawModel = toStringOrNull((value as Record<string, unknown>).model);
+    const model = rawModel && normalizeQualifiedModel(rawModel);
+    const thinking = normalizeThinking((value as Record<string, unknown>).thinking);
+    if (!model || !thinking) continue;
+
+    const key = `${model}\u0000${thinking}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    choices.push({ model, thinking: thinking as ThinkingLevelName });
+  }
+  return choices;
+}
+
 function mergeRoleConfig(base: RoleModelConfig, raw: any): RoleModelConfig {
   if (!raw || typeof raw !== "object") return base;
   return {
@@ -297,9 +327,14 @@ function favoriteModelConfigFromRaw(
 /**
  * Apply one raw settings object on top of an accumulator, in place.
  */
-function applyLayer(acc: PiExtendedTeamsSettings, raw: any, options: { favoriteModels?: boolean } = {}): void {
+function applyLayer(
+  acc: PiExtendedTeamsSettings,
+  raw: any,
+  options: { favoriteModels?: boolean; allowedModelChoices?: boolean } = {}
+): void {
   if (!raw || typeof raw !== "object") return;
   const includeFavoriteModels = options.favoriteModels !== false;
+  const includeAllowedModelChoices = options.allowedModelChoices !== false;
 
   if (raw.activityColors && typeof raw.activityColors === "object" && !Array.isArray(raw.activityColors)) {
     for (const key of Object.keys(DEFAULT_ACTIVITY_COLORS) as Array<keyof ActivityColors>) {
@@ -363,6 +398,10 @@ function applyLayer(acc: PiExtendedTeamsSettings, raw: any, options: { favoriteM
     }
   }
 
+  if (includeAllowedModelChoices && "allowedModelChoices" in raw) {
+    acc.allowedModelChoices = allowedModelChoicesFromRaw(raw.allowedModelChoices);
+  }
+
   if (raw.categories && typeof raw.categories === "object") {
     for (const [name, value] of Object.entries<any>(raw.categories)) {
       if (!value || typeof value !== "object") continue;
@@ -414,10 +453,13 @@ export function loadSettings(options?: {
 
   applyLayer(acc, readJson(globalSettingsPath(homeDir)));
   if (options?.projectDir) {
-    // Favorite model slots are intentionally global-only: /agents-favorite-models
-    // writes ~/.pi/agent/pi-extended-teams/settings.json, so spawn resolution must
-    // not be shadowed by project-local slot values the picker cannot update.
-    applyLayer(acc, readJson(projectSettingsPath(options.projectDir)), { favoriteModels: false });
+    // Favorite model slots and approved model choices are intentionally global-only:
+    // their pickers write ~/.pi/agent/pi-extended-teams/settings.json, so project
+    // values must not shadow choices those pickers cannot update.
+    applyLayer(acc, readJson(projectSettingsPath(options.projectDir)), {
+      favoriteModels: false,
+      allowedModelChoices: false,
+    });
   }
 
   return acc;
@@ -532,6 +574,33 @@ export function replaceGlobalFavoriteModels(
   const raw = readRawSettingsObject(filePath);
   raw.favoriteModels = next;
   writeRawSettingsObject(filePath, raw);
+}
+
+/** Persist exact session-selectable model choices without replacing unrelated settings. */
+export function replaceGlobalAllowedModelChoices(
+  choices: AllowedModelChoice[],
+  options?: { homeDir?: string }
+): void {
+  const filePath = globalSettingsPath(options?.homeDir ?? os.homedir());
+  const raw = readRawSettingsObject(filePath);
+  raw.allowedModelChoices = allowedModelChoicesFromRaw(choices);
+  writeRawSettingsObject(filePath, raw);
+}
+
+
+/** Serialize read-modify-write updates from overlapping Pi sessions. */
+export async function updateGlobalAllowedModelChoices(
+  update: (current: readonly AllowedModelChoice[]) => AllowedModelChoice[],
+  options?: { homeDir?: string }
+): Promise<AllowedModelChoice[]> {
+  const filePath = globalSettingsPath(options?.homeDir ?? os.homedir());
+  return withLock(filePath, async () => {
+    const raw = readRawSettingsObject(filePath);
+    const next = allowedModelChoicesFromRaw(update(allowedModelChoicesFromRaw(raw.allowedModelChoices)));
+    raw.allowedModelChoices = next;
+    writeRawSettingsObject(filePath, raw);
+    return next;
+  });
 }
 
 /** Persist the spawned-agent extension policy without replacing unrelated settings. */

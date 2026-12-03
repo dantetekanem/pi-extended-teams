@@ -254,4 +254,18 @@ describe("write queue utilities", () => {
     });
     expect(member.joinedAt).toEqual(expect.any(Number));
   });
+
+
+  it("uses a caller-supplied checked slot without re-resolving global settings", () => {
+    const member = queuedWriteSpawnToMember("team", {
+      id: "session-queued",
+      name: "writer-a",
+      prompt: "Implement it",
+      cwd: testDir,
+      modelSlot: "write-patch",
+      requestedAt: 1,
+    }, { model: "session/model", thinking: "low" });
+
+    expect(member).toMatchObject({ model: "session/model", thinking: "low", modelSlot: "write-patch" });
+  });
 });

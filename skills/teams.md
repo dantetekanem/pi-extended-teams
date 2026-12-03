@@ -39,7 +39,24 @@ Otherwise, before choosing delegation for substantial work:
 
 ## Default flow
 
-Use the routing policy above, then `spawn_agent` for one genuine helper lane or `spawn_swarm_agents` for a batch of independent lanes. The current Pi session is the implicit container; do not create or manage a separate team. Spawn by canonical `model_slot` intent tier only; never pass `role`, raw `model`, or `thinking` directly. `/agents-favorite-models` can map the eight tiers—`read-collect`, `read-review`, `read-analyze`, `read-critical`, `write-patch`, `write-feature`, `write-system`, and `write-critical`—to specific models and effort. Until a tier is configured, it uses the current lead-session model and thinking level. See `README.md` for tier-selection examples.
+Use the routing policy above, then `spawn_agent` for one genuine helper lane or `spawn_swarm_agents` for a batch of independent lanes. The current Pi session is the implicit container; do not create or manage a separate team. Spawn by canonical `model_slot` intent tier only; never pass `role`, raw `model`, or `thinking` directly. Global favorites map the eight tiers—`read-collect`, `read-review`, `read-analyze`, `read-critical`, `write-patch`, `write-feature`, `write-system`, and `write-critical`—to persistent defaults. Until a tier is configured, it uses the current lead-session model and thinking level. See `README.md` for tier-selection examples.
+
+### Model-selection contract
+
+Before proposing agent models, tell the user that global favorites remain the default and that only exact persistent allowlisted model-and-effort pairs may be selected. The user manages those pairs with:
+
+```text
+/agents-favorite-models allowed
+/agents-favorite-models allowed add <provider/model> <effort>
+/agents-favorite-models allowed remove <provider/model> <effort>
+/agents-favorite-models allowed clear
+```
+
+The picker limits choices to models authenticated and scoped to the current Pi session and effort levels the selected model supports. Existing `/agents-favorite-models` continues to configure global tier favorites. Do not describe a premium-model example, such as Astra or Fable, as the complete allowlist.
+
+A lead may call `set_session_agent_models` only to propose a complete mapping for all eight tiers. The proposal must use allowed pairs and must show the user the entire tier diff for confirmation; it does not apply anything before that confirmation. After confirmation, the mapping is session-only, durable, and locked. It has precedence over global favorites, including a favorite's external harness binding, which in turn have precedence over the lead model and effort.
+
+Never call `set_session_agent_models` to clear, replace, or unlock a confirmed mapping. Only the user command `/agents-session-models clear` unlocks it. For future and queued launches, an unavailable, revoked, or unsupported selected pair must fail closed; do not substitute a favorite, lead choice, different model, or different effort. Running agents keep their original selection.
 
 ```text
 spawn_swarm_agents({

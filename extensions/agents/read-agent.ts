@@ -25,7 +25,9 @@ import { createAgentCommunicationTools, formatRepairRequest, type SubmittedAgent
 import { registerSpawnedAgentCommunicationGuard, SPAWNED_AGENT_COMMUNICATION_GUIDANCE, USER_INTERACTION_TOOLS } from "../tools/spawned-agent-policy";
 import { requireWriteAgentTeam } from "../team/roster";
 import { isPiPromptPlanningMember, shouldSuppressLeadReportInjection } from "../../src/utils/workflow-metadata";
-import { canonicalPersistedModelSlot, loadSettings, requireFavoriteModelLevel } from "../../src/utils/settings";
+import { canonicalPersistedModelSlot, loadSettings, normalizeFavoriteModelSlot, roleForFavoriteModelSlot } from "../../src/utils/settings";
+import { getSupportedThinkingLevels } from "../../src/utils/thinking-levels";
+import { reduceSessionModelPolicy, resolveSessionModelSlot } from "../team/session-model-policy";
 import { parseQualifiedModel } from "../../src/utils/model-resolution";
 import { closePersistedRecipient } from "../team/recipient-closure";
 import { generateExtensionInstanceId, generateLifecycleRunId, withLifecycleTombstoneLock } from "../../src/utils/lifecycle-tombstone";
@@ -653,15 +655,51 @@ async function ensureReadHelperCompletionMessages(
   }
 }
 
-function assertMemberUsesConfiguredLevel(member: Member): void {
+function effectiveReadAgentLevel(member: Member, ctx: any): { model: string; thinking: Member["thinking"]; sessionLocked: boolean } {
   const settings = loadSettings({ projectDir: member.cwd });
-  const level = requireFavoriteModelLevel(settings, member.modelSlot);
+  const policy = reduceSessionModelPolicy(ctx?.sessionManager?.getEntries?.() ?? [], settings.allowedModelChoices ?? []);
+  const sessionPair = resolveSessionModelSlot(policy, member.modelSlot, settings.allowedModelChoices ?? []);
+  const slot = normalizeFavoriteModelSlot(member.modelSlot);
+  if (!slot) throw new Error(`Unknown intent tier "${String(member.modelSlot)}". Spawn agents by intent tier only.`);
+
   const role = member.role || "read";
-  if (role !== level.role) {
-    throw new Error(`Agent ${member.name} level ${level.slot} resolves to role ${level.role}, not ${role}. Spawn agents by level only.`);
+  const expectedRole = roleForFavoriteModelSlot(slot);
+  if (role !== expectedRole) {
+    throw new Error(`Agent ${member.name} level ${slot} resolves to role ${expectedRole}, not ${role}. Spawn agents by level only.`);
   }
-  if (member.model !== level.model || member.thinking !== level.thinking) {
-    throw new Error(`Agent ${member.name} must use configured level ${level.slot}; direct model/thinking overrides are not allowed.`);
+
+  const favorite = settings.favoriteModels[slot];
+  const expected = sessionPair
+    ? { model: sessionPair.model, thinking: sessionPair.thinking, sessionLocked: true }
+    : favorite?.model && favorite.thinking
+      ? { model: favorite.model, thinking: favorite.thinking as Member["thinking"], sessionLocked: false }
+      : currentLeadReadAgentLevel(ctx, slot);
+  if (member.model !== expected.model || member.thinking !== expected.thinking) {
+    throw new Error(`Agent ${member.name} must use resolved intent tier ${slot}; direct model/thinking overrides are not allowed.`);
+  }
+  return expected;
+}
+
+function currentLeadReadAgentLevel(ctx: any, slot: string): { model: string; thinking: Member["thinking"]; sessionLocked: false } {
+  const provider = ctx?.model?.provider;
+  const modelId = ctx?.model?.id;
+  if (typeof provider !== "string" || !provider || typeof modelId !== "string" || !modelId) {
+    throw new Error(`Intent tier ${slot} is not configured and the current lead model is unavailable.`);
+  }
+  if (typeof ctx?.thinkingLevel !== "string" || !ctx.thinkingLevel) {
+    throw new Error(`Intent tier ${slot} is not configured and the current lead thinking level is unavailable.`);
+  }
+  return { model: `${provider}/${modelId}`, thinking: ctx.thinkingLevel as Member["thinking"], sessionLocked: false };
+}
+
+async function requireLockedReadAgentPairAvailable(ctx: any, model: string, thinking: Member["thinking"]): Promise<void> {
+  let available: any[] | undefined;
+  // Pi's registry returns a plain array; older hosts and tests return a promise.
+  try { available = await ctx?.modelRegistry?.getAvailable?.(); } catch { available = []; }
+  const registered = available?.find((candidate: any) => `${candidate.provider}/${candidate.id}` === model);
+  if (!registered) throw new Error(`Model "${model}" is not available in this Pi session.`);
+  if (!getSupportedThinkingLevels(registered).includes(thinking as any)) {
+    throw new Error(`Thinking level "${thinking}" is not available for ${model}.`);
   }
 }
 
@@ -672,7 +710,8 @@ export async function runReadAgentInProcess(
   ctx: any,
   options: RunReadAgentOptions
 ): Promise<void> {
-  assertMemberUsesConfiguredLevel(member);
+  const effectiveLevel = effectiveReadAgentLevel(member, ctx);
+  if (effectiveLevel.sessionLocked) await requireLockedReadAgentPairAvailable(ctx, effectiveLevel.model, effectiveLevel.thinking);
   const key = options.readAgentKey(readTeamName, member.name);
   const role = member.role || "read";
   const roleLabel = role === "write" ? "edit-allowed" : "read-only";

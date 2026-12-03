@@ -255,7 +255,23 @@ function makeRunOptions(runningReadAgents = new Map<string, RunningReadAgent>())
   };
 }
 
+function sessionPolicyEntries(pair: { model: string; thinking: string }) {
+  return [{
+    type: "custom",
+    customType: "pi-extended-teams-session-model-policy-v1",
+    data: {
+      version: 1,
+      action: "set",
+      mapping: Object.fromEntries([
+        "read-collect", "read-review", "read-analyze", "read-critical",
+        "write-patch", "write-feature", "write-system", "write-critical",
+      ].map(slot => [slot, pair])),
+    },
+  }];
+}
+
 describe("in-process read agent tool wiring", () => {
+
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-extended-teams-read-agent-"));
     piMocks.loaderOptions.length = 0;
@@ -297,6 +313,80 @@ describe("in-process read agent tool wiring", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     if (root && fs.existsSync(root)) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+
+  it("uses a locked session pair instead of the global favorite and validates it once before child creation", async () => {
+    const sessionPair = { model: "session/model", thinking: "low" };
+    writeFavoriteLevels({ allowedModelChoices: [sessionPair] });
+    const member = { ...fixtureMember("session-reader"), model: sessionPair.model, thinking: sessionPair.thinking as any, modelSlot: "read-review" };
+    writeTeamConfig("team", member);
+    const session = makeSession();
+    piMocks.createAgentSession.mockResolvedValue({ session });
+
+    await runReadAgentInProcess("team", member, "inspect", {
+      sessionManager: { getSessionId: () => "lead", getEntries: () => sessionPolicyEntries(sessionPair) },
+      modelRegistry: {
+        getAvailable: vi.fn(() => [{ provider: "session", id: "model", reasoning: true }]),
+        find: vi.fn(() => ({ provider: "session", id: "model", reasoning: true })),
+      },
+    }, makeRunOptions());
+
+    expect(piMocks.createAgentSession.mock.calls[0][0]).toMatchObject({ thinkingLevel: "low", model: { provider: "session", id: "model" } });
+  });
+
+  it("retains global favorite behavior when no session policy is locked", async () => {
+    const member = { ...fixtureMember("global-reader"), modelSlot: "read-review", model: "provider/model", thinking: "high" as const };
+    writeTeamConfig("team", member);
+    await expect(runReadAgentInProcess("team", member, "inspect", {
+      sessionManager: { getSessionId: () => "lead", getEntries: () => [] },
+      modelRegistry: { find: vi.fn(() => ({ provider: "provider", id: "model" })) },
+    }, makeRunOptions())).resolves.toBeUndefined();
+  });
+
+  it("inherits the current lead pair when its intent tier has no favorite", async () => {
+    const settingsPath = path.join(root, ".pi", "agent", "pi-extended-teams", "settings.json");
+    fs.writeFileSync(settingsPath, JSON.stringify({ favoriteModels: {} }));
+    const member = { ...fixtureMember("lead-reader"), model: "lead/model", thinking: "high" as const, modelSlot: "read-review" };
+    writeTeamConfig("team", member);
+    const session = makeSession();
+    piMocks.createAgentSession.mockResolvedValue({ session });
+
+    await runReadAgentInProcess("team", member, "inspect", {
+      model: { provider: "lead", id: "model" },
+      thinkingLevel: "high",
+      sessionManager: { getSessionId: () => "lead", getEntries: () => [] },
+      modelRegistry: { find: vi.fn(() => ({ provider: "lead", id: "model" })) },
+    }, makeRunOptions());
+
+    expect(piMocks.createAgentSession.mock.calls[0][0]).toMatchObject({ thinkingLevel: "high", model: { provider: "lead", id: "model" } });
+  });
+
+  it("rejects a direct pair mismatch against the locked session mapping", async () => {
+    const sessionPair = { model: "session/model", thinking: "low" };
+    writeFavoriteLevels({ allowedModelChoices: [sessionPair] });
+    const member = { ...fixtureMember("mismatched-reader"), modelSlot: "read-review" };
+    writeTeamConfig("team", member);
+    await expect(runReadAgentInProcess("team", member, "inspect", {
+      sessionManager: { getSessionId: () => "lead", getEntries: () => sessionPolicyEntries(sessionPair) },
+      modelRegistry: { getAvailable: vi.fn() },
+    }, makeRunOptions())).rejects.toThrow(/direct model\/thinking overrides/i);
+  });
+
+  it.each([
+    ["revoked", [], [{ provider: "session", id: "model", reasoning: true }], /no longer approved/i],
+    ["unavailable", [{ model: "session/model", thinking: "low" }], [], /not available in this Pi session/i],
+    ["unsupported", [{ model: "session/model", thinking: "low" }], [{ provider: "session", id: "model", reasoning: false }], /Thinking level "low" is not available/i],
+  ])("fails closed for a %s locked mapping", async (_label, allowedModelChoices, available, expected) => {
+    const sessionPair = { model: "session/model", thinking: "low" };
+    writeFavoriteLevels({ allowedModelChoices });
+    const member = { ...fixtureMember("locked-reader"), model: sessionPair.model, thinking: sessionPair.thinking as any, modelSlot: "read-review" };
+    writeTeamConfig("team", member);
+    await expect(runReadAgentInProcess("team", member, "inspect", {
+      sessionManager: { getSessionId: () => "lead", getEntries: () => sessionPolicyEntries(sessionPair) },
+      modelRegistry: { getAvailable: vi.fn(async () => available), find: vi.fn() },
+    }, makeRunOptions())).rejects.toThrow(expected);
+    expect(piMocks.createAgentSession).not.toHaveBeenCalled();
   });
 
   it.each(["completed-source", "completed-save", "failed-source", "stale-source"])("settles owned checkpoint publication without late delivery: %s", async mode => {

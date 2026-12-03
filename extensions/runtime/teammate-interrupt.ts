@@ -26,7 +26,7 @@ export interface TeammateInterrupterOptions {
 }
 
 type ResultFields = Omit<TeammateInterruptResult, "status" | "agentName" | "message">;
-type InterruptTeammate = (agentName: string) => Promise<TeammateInterruptResult>;
+type InterruptTeammate = (agentName: string, expectedRunId?: string) => Promise<TeammateInterruptResult>;
 
 function result(status: TeammateInterruptStatus, agentName: string, message: string, fields: ResultFields = {}): TeammateInterruptResult {
   return { status, agentName, message, ...fields };
@@ -202,7 +202,7 @@ async function interruptWriter(
 }
 
 export function createTeammateInterrupter(options: TeammateInterrupterOptions): InterruptTeammate {
-  return async (agentNameInput: string): Promise<TeammateInterruptResult> => {
+  return async (agentNameInput: string, expectedRunId?: string): Promise<TeammateInterruptResult> => {
     const agentName = agentNameInput.trim();
     const teamName = options.getTeamName();
     if (!teamName) return result("unsupported", agentName, "No active agent session is available to interrupt.", { reason: "no-active-session" });
@@ -210,6 +210,7 @@ export function createTeammateInterrupter(options: TeammateInterrupterOptions): 
     try {
       const config = await teams.readConfig(teamName);
       const member = activeMember(config.members, agentName);
+      if (expectedRunId && member?.lifecycleRunId !== expectedRunId) return result("not_found", agentName, "That subagent is no longer active.");
       if (!member) return result("not_found", agentName, `Agent ${agentName} is not active in this session.`);
 
       const state = options.runningReadAgents.get(options.readAgentKey(teamName, agentName));

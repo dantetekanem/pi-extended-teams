@@ -1496,6 +1496,25 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
 
   return {
     host: host!, coordination, taskTools,
+    async parentAction(sessionId, { action, name, lifecycle, text }) {
+      const team = teamName;
+      if (!team || team !== `session-${sessionId}` || executionClosing) throw Error("That team is no longer active.");
+      const member = (await teams.readConfig(team)).members.find(item =>
+        item.name === name && item.name !== "team-lead" && item.isActive !== false && item.lifecycleRunId === lifecycle);
+      if (!member || teamName !== team || executionClosing) throw Error("That subagent is no longer active.");
+      if (action === "interrupt") return (await interruptTeammate(name, lifecycle)).message;
+      if (action === "message") {
+        if (!await deliverMessageToActiveAgent(team, name, text!, lifecycle)) {
+          await messaging.sendPlainMessageIfRunning(team, "team-lead", name, text!, "Message from user", undefined, { expectedRecipientRunId: lifecycle });
+        }
+        return `Message sent to ${name}.`;
+      }
+      const result = await shutdownTeammate(team, member);
+      if (result.status !== "settled" || !result.finalized || !result.removedMember) throw Error(result.error || `Stop incomplete: ${result.status}.`);
+      await messaging.sendPlainMessage(team, "system", "team-lead", `The user stopped subagent ${name}.`, `Stopped ${name}`, "yellow")
+        .catch(warnGroup);
+      return `Stopped ${name}.`;
+    },
     hasWork: () => runningReadAgents.size > 0 || activeWritersTabs.length > 0 || pendingRootAdmissions.size > 0 || teamToolsRuntime?.hasPendingWork() === true,
     async attach(binding) {
       host!.attach(binding);

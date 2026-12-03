@@ -291,6 +291,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
   function spawnResolutionDetails(member: Member, params: any, resolved: ReturnType<typeof resolveModel>, extras: Record<string, any> = {}): Record<string, any> {
     return {
       ...memberResolutionDetails(member, params, extras),
+      lifecycleRunId: member.lifecycleRunId,
       modelSource: resolved.modelSource,
     };
   }

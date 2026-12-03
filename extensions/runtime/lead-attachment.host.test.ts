@@ -23,6 +23,7 @@ it("reattaches through the installed SDK reload with stale APIs and no child res
       // provider execution. Those contracts have separate integration fixtures.
       coordination: {} as TeamExecutionOwner["coordination"],
       taskTools: {} as TeamExecutionOwner["taskTools"],
+      parentAction: vi.fn(),
       hasWork: () => true,
       attach(binding) { contexts.push(binding.ctx); host.attach(binding); },
       activate: () => host.flush(),

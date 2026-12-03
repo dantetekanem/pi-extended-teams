@@ -12,11 +12,14 @@ import { registerExtensionsCommand } from "../ui/extensions-command";
 import { registerOnboardingCommand } from "../ui/onboarding-command";
 import { registerCheckpointsCommand } from "../ui/checkpoints-command";
 
+import { serveParentControls, type ParentAction } from "./parent-control";
+
 export interface TeamExecutionOwner extends ReloadOwner<TeamHostBinding> {
   host: ReturnType<typeof createTeamHost>;
   coordination: CoordinationToolsOptions;
   taskTools: TaskRuntimeToolsOptions;
   activate(): void;
+  parentAction(sessionId: string, request: ParentAction): Promise<string>;
 }
 
 export function registerLeadAttachment(pi: ExtensionAPI, createOwner: () => TeamExecutionOwner): void {
@@ -75,8 +78,18 @@ export function registerLeadAttachment(pi: ExtensionAPI, createOwner: () => Team
     handler: ctx => execution().host.shortcuts.get(Key.alt("tab"))?.handler(execution().host.snapshot(ctx)),
   });
 
-  pi.on("session_start", (event, ctx) => attach(ctx, event));
+  let controls: AbortController | undefined;
+  pi.on("session_start", async (event, ctx) => {
+    await attach(ctx, event);
+    if (!("mode" in ctx) || ctx.mode !== "rpc" || process.env.PI_TEAMS_PARENT_CONTROLS !== "1") return;
+    controls?.abort();
+    controls = new AbortController();
+    const session = ctx.sessionManager.getSessionId();
+    void serveParentControls((...args) => ctx.ui.input(...args), request => execution().parentAction(session, request), controls.signal)
+      .catch(error => ctx.ui.notify(`Subagent controls closed: ${String(error)}`, "warning"));
+  });
   pi.on("session_shutdown", async event => {
+    controls?.abort();
     const current = connection;
     connection = undefined;
     await current?.shutdown(event.reason ?? "quit");

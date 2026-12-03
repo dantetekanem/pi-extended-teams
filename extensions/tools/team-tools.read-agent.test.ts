@@ -586,13 +586,17 @@ describe("public agent spawn tools", () => {
     const [, firstMember, firstPrompt] = harness.runReadAgentInProcess.mock.calls[0];
     expect(firstMember.prompt).toBe("Read API contracts in src/api");
     expect(firstMember.peerPlan).toContain(secondName);
-    expect(firstPrompt).toContain("Read callers in src/client; depends on api-reader");
+    expect(firstPrompt).toContain("Read API contracts in src/api");
+    expect(firstPrompt.match(/Read API contracts in src\/api/g)).toHaveLength(1);
+    expect(firstPrompt).not.toContain("Read callers in src/client; depends on api-reader");
     expect(firstPrompt).toContain("api-reader");
     harness.completions.get("api-reader")!();
     await vi.waitFor(() => expect(harness.runReadAgentInProcess).toHaveBeenCalledTimes(2));
     const [, secondMember, secondPrompt] = harness.runReadAgentInProcess.mock.calls[1];
     expect(secondMember.peerPlan).toBe(firstMember.peerPlan);
     expect(secondPrompt).toContain(firstMember.peerPlan!);
+    expect(secondPrompt).toContain("Read callers in src/client; depends on api-reader");
+    expect(secondPrompt).not.toContain("Read API contracts in src/api");
   });
 
   it("rejects duplicate canonical peer names before starting a batch", async () => {

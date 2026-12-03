@@ -1214,7 +1214,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
       peerPlan: spawnOptions.peerPlan ?? formatPeerPlan(spawnOptions.nestedParent?.name ?? "team-lead", [
         ...teamConfig.members.filter(peer => peer.name !== "team-lead" && peer.isActive !== false),
         ...readQueue(safeTeamName).map(queued => queued.member),
-        { name: safeName, prompt: params.prompt, modelSlot },
+        { name: safeName, modelSlot },
       ]),
       color: role === "read" ? "cyan" : "blue",
       thinking: chosenThinking,
@@ -1491,7 +1491,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
           const names = mergedAgents.map((agent: any, index: number) => paths.sanitizeName(agent.name || generatedAgentName(index)));
           requireUniquePeerNames(names);
           const peerPlan = formatPeerPlan(binding.parent.name, mergedAgents.map((agent: any, index: number) => ({
-            name: names[index], prompt: agent.prompt, modelSlot: agent.model_slot,
+            name: names[index], modelSlot: agent.model_slot,
           })));
           const spawned: any[] = [];
           const failed: Array<{ name: string; error: string }> = [];
@@ -1581,7 +1581,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
           };
         }
         const peerPlan = formatPeerPlan("team-lead", mergedAgents.map((agent: any, index: number) => ({
-          name: names[index], prompt: agent.prompt, modelSlot: agent.model_slot,
+          name: names[index], modelSlot: agent.model_slot,
         })));
         const spawned: any[] = [];
         const failed: Array<{ name: string; error: string }> = [];

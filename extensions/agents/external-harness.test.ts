@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs/promises";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { createExternalHarnessRun, type ExternalHarnessTransport } from "./external-harness";
@@ -210,7 +210,7 @@ for (const [file, data] of [[field("Report file"), report], [field("Completion f
     await run.start();
     const report = await run.result;
     const output = JSON.parse(report.content);
-    expect(output.args).toEqual([...f.profile.args, "--print"]);
+    expect(output.args).toEqual([...f.profile.args, "--print", "--add-dir", path.dirname(run.reportPath!)]);
     expect(JSON.parse(await fs.readFile(path.join(path.dirname(run.reportPath!), "launch.json"), "utf8"))).toMatchObject({ command, argv: output.args });
     expect(output.cwd).toBe(await fs.realpath(f.cwd));
     expect(output.herdr).toBeUndefined();
@@ -254,20 +254,69 @@ for (const [file, data] of [[field("Report file"), report], [field("Completion f
     expect(f.calls).toEqual([]);
   });
 
-  it("retains only the bounded stderr tail in the process-exit diagnostic", async () => {
+  it.each([["stderr", "Stderr"], ["stdout", "Output"]])("retains only the bounded %s tail in the process-exit diagnostic", async (stream, label) => {
     const f = await fixture();
     vi.mocked(process.kill).mockRestore();
     const command = path.join(f.cwd, "fake-claude");
-    await fs.writeFile(command, `#!${process.execPath}\nprocess.stderr.write("x".repeat(5000) + "TAIL");\n`, { mode: 0o700 });
+    await fs.writeFile(command, `#!${process.execPath}\nprocess.${stream}.write("x".repeat(5000) + "TAIL");\n`, { mode: 0o700 });
     const run = f.make({ herdrEnv: false, profile: { ...f.profile, command } });
     await run.start();
     const failure = await run.result.then(() => new Error("Expected process exit failure"), error => error as Error);
     expect(failure.message).toContain("External harness process exited without an explicit report.");
-    const match = failure.message.match(/Stderr: ([^ ]+)\./);
+    const match = failure.message.match(new RegExp(`${label}: ([^ ]+)\\.`));
     expect(match).not.toBeNull();
     const tail = await fs.readFile(match![1]);
     expect(tail).toHaveLength(4096);
     expect(tail.toString().endsWith("TAIL")).toBe(true);
+    await run.stop();
+  });
+
+  it.each(["SIGTERM", "SIGHUP", "SIGKILL"] as const)("ends the headless CLI when its owner dies by %s and skips its exit hook", async signal => {
+    const f = await fixture();
+    vi.mocked(process.kill).mockRestore();
+    const pidFile = path.join(f.cwd, "cli.pid");
+    const command = path.join(f.cwd, "fake-claude");
+    await fs.writeFile(command, `#!${process.execPath}\nrequire("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetInterval(() => {}, 1000);\n`, { mode: 0o700 });
+    const repo = path.resolve(__dirname, "../..");
+    const owner = path.join(f.cwd, "owner.cjs");
+    await fs.writeFile(owner, `const { createJiti } = require(${JSON.stringify(path.join(repo, "node_modules/jiti"))});
+createJiti(__filename).import(${JSON.stringify(path.join(repo, "extensions/agents/external-harness.ts"))}).then(({ createExternalHarnessRun }) =>
+  createExternalHarnessRun({ profile: ${JSON.stringify({ ...f.profile, command })}, cwd: ${JSON.stringify(f.cwd)}, prompt: "Work", runId: "run-123", agentName: "ext_review", herdrEnv: false }).start());
+setInterval(() => {}, 1000);
+`);
+    const pi = spawn(process.execPath, [owner], { env: { ...process.env, TMPDIR: root }, stdio: "ignore" });
+    let cli: number | undefined;
+    try {
+      await vi.waitFor(async () => { cli = Number(await fs.readFile(pidFile, "utf8")); expect(cli).toBeGreaterThan(0); }, { timeout: 10_000 });
+      pi.kill(signal);
+      await vi.waitFor(() => expect(() => process.kill(cli!, 0)).toThrow(/ESRCH/), { timeout: 5_000 });
+    } finally {
+      pi.kill("SIGKILL");
+      if (cli) try { process.kill(cli, "SIGKILL"); } catch { /* Already gone. */ }
+    }
+  }, 20_000);
+
+  it.each([
+    ["empty", "", true],
+    ["half-written", "{\"runId\":", true],
+    ["never finished", "{\"runId\":", false],
+  ])("treats a %s completion file as unwritten until the CLI exits", async (_case, partial, finishes) => {
+    const f = await fixture();
+    vi.mocked(process.kill).mockRestore();
+    const command = path.join(f.cwd, "fake-claude");
+    await fs.writeFile(command, `#!${process.execPath}
+const fs = require("fs");
+const prompt = fs.readFileSync(0, "utf8");
+const field = key => prompt.split("\\n").find(line => line.startsWith(key + ": ")).slice(key.length + 2);
+const marker = { runId: field("Run ID"), outcome: "succeeded" };
+fs.writeFileSync(field("Report file"), JSON.stringify({ ...marker, content: "Written in place", artifacts: [] }));
+fs.writeFileSync(field("Completion file"), ${JSON.stringify(partial)});
+setTimeout(() => { if (${finishes}) fs.writeFileSync(field("Completion file"), JSON.stringify(marker)); }, 1200);
+`, { mode: 0o700 });
+    const run = f.make({ herdrEnv: false, profile: { ...f.profile, command } });
+    await run.start();
+    if (finishes) await expect(run.result).resolves.toMatchObject({ outcome: "succeeded", content: "Written in place" });
+    else await expect(run.result).rejects.toThrow(/Invalid external completion/);
     await run.stop();
   });
 

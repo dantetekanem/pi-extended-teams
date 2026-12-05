@@ -94,16 +94,26 @@ function unregisterProcessGroup(pid: number) {
   if (liveProcessGroups.size === 0) process.off("exit", killLiveProcessGroups);
 }
 
+/** A file tool can expose a JSON artifact before its single write lands: empty or cut off. */
+class UnfinishedArtifactError extends Error {}
+
 async function boundedJson(filename: string, maxBytes: number): Promise<Record<string, unknown>> {
   const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | fsConstants.O_NONBLOCK;
   const handle = await files.open(filename, flags);
   try {
     const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > maxBytes || stat.size === 0) throw new Error(`Invalid or oversized artifact: ${filename}`);
+    if (!stat.isFile() || stat.size > maxBytes) throw new Error(`Invalid or oversized artifact: ${filename}`);
+    if (stat.size === 0) throw new UnfinishedArtifactError(`Empty artifact: ${filename}`);
     const bytes = Buffer.alloc(stat.size);
     const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
-    if (bytesRead !== bytes.length) throw new Error(`Incomplete artifact: ${filename}`);
-    return object(JSON.parse(bytes.toString("utf8")));
+    if (bytesRead !== bytes.length) throw new UnfinishedArtifactError(`Incomplete artifact: ${filename}`);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(bytes.toString("utf8"));
+    } catch (error) {
+      throw new UnfinishedArtifactError(`Unfinished JSON artifact: ${filename}: ${String(error)}`);
+    }
+    return object(parsed);
   } finally {
     await handle.close();
   }
@@ -140,7 +150,10 @@ export function createExternalHarnessRun({ profile, cwd, prompt, runId, agentNam
   let agentStartFailureCode: string | undefined;
   let startupDiagnosticPath: string | undefined;
   let stderrTail = Buffer.alloc(0);
-  let stderrPath: string | undefined;
+  let outputTail = Buffer.alloc(0);
+  let streamsClosed: Promise<void> | undefined;
+  let exitDiagnostic: Promise<string> | undefined;
+  let unfinishedMarkerSince: number | undefined;
 
   function settle(value: ExternalHarnessResult | Error) {
     if (settled) return;
@@ -152,13 +165,18 @@ export function createExternalHarnessRun({ profile, cwd, prompt, runId, agentNam
     else resolveResult(value);
   }
 
-  async function checkCompletion() {
+  async function checkCompletion(final = false) {
     if (settled || !markerPath || !reportPath) return;
     let marker: Record<string, unknown>;
     try {
       marker = await boundedJson(markerPath, 4096);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      // A write in place lands within milliseconds. Read again until the grace ends or the process exits.
+      if (error instanceof UnfinishedArtifactError && !final) {
+        unfinishedMarkerSince ??= Date.now();
+        if (Date.now() - unfinishedMarkerSince < 2000) return;
+      }
       settle(new Error(`Invalid external completion: ${String(error)}`));
       return;
     }
@@ -222,17 +240,28 @@ export function createExternalHarnessRun({ profile, cwd, prompt, runId, agentNam
     await checkCapacity();
     if (settled || !processExited()) return;
     // Re-read after exit proof so a final marker written during the first read wins.
-    await checkCompletion();
+    await checkCompletion(true);
     if (!settled) {
-      let diagnostic = "";
-      if (stderrTail.length && directory) {
-        try {
-          stderrPath = path.join(directory, "stderr.log");
-          await files.writeFile(stderrPath, stderrTail, { mode: 0o600, flag: "wx" });
-          diagnostic = ` Stderr: ${stderrPath}.`;
-        } catch { stderrPath = undefined; }
-      }
+      // Concurrent checks share one retention, so the error always names the saved tails.
+      exitDiagnostic ??= (async () => {
+        // Let the last buffered output arrive; a lingering descendant cannot hold this open for long.
+        if (streamsClosed) await Promise.race([streamsClosed, new Promise(resolve => setTimeout(resolve, 1000))]);
+        const parts = await Promise.all([retainTail("stderr.log", stderrTail, "Stderr"), retainTail("output.log", outputTail, "Output")]);
+        return parts.join("");
+      })();
+      const diagnostic = await exitDiagnostic;
       if (!settled) settle(new Error(`External harness process exited without an explicit report.${diagnostic}`));
+    }
+  }
+
+  async function retainTail(name: string, tail: Buffer, label: string): Promise<string> {
+    if (!tail.length || !directory) return "";
+    const filename = path.join(directory, name);
+    try {
+      await files.writeFile(filename, tail, { mode: 0o600, flag: "wx" });
+      return ` ${label}: ${filename}.`;
+    } catch {
+      return "";
     }
   }
 
@@ -333,10 +362,11 @@ export function createExternalHarnessRun({ profile, cwd, prompt, runId, agentNam
   async function startProcess(args: string[], launchPrompt: string) {
     processTransport = true;
     // A pane has a TTY; a direct child needs the CLI's non-interactive mode.
-    // The shared template still says "Herdr pane"; this cosmetic text does not change the artifact contract.
     const argv = [...args];
     if (profile.kind === "claude") {
       if (!argv.includes("--print") && !argv.includes("-p")) argv.push("--print");
+      // Nobody can approve access to the private run folder headlessly, so it must start within reach.
+      argv.push("--add-dir", directory!);
     } else if (profile.kind === "codex" && argv.includes("exec")) {
       if (!argv.includes("-")) argv.push("-");
     } else if (profile.kind === "opencode" && argv.includes("run")) {
@@ -348,14 +378,21 @@ export function createExternalHarnessRun({ profile, cwd, prompt, runId, agentNam
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("HERDR_") && key !== "PI_EXTENDED_TEAMS_HERDR_RESUME"));
     try {
       await files.writeFile(path.join(directory!, "launch.json"), JSON.stringify({ runId, command: profile.command, argv }), { mode: 0o600, flag: "wx" });
+      // Checked here so a missing CLI keeps its startup diagnostic; the guard only launches what exists.
+      if (path.isAbsolute(profile.command)) await files.access(profile.command, fsConstants.X_OK);
       if (stopped) throw new Error("External harness startup stopped.");
-      child = spawn(profile.command, argv, { cwd, env, detached: true, stdio: ["pipe", "ignore", "pipe"] });
-      child.stderr?.on("data", (chunk: Buffer | string) => {
+      // The guard leads this detached process group and runs the CLI inside it with these pipes. It ends
+      // the group when Pi's IPC channel closes, so a signal or crash that skips the exit hook still stops it.
+      const guard = path.join(__dirname, "external-process-guard.mjs");
+      child = spawn(process.execPath, [guard, profile.command, ...argv], { cwd, env, detached: true, stdio: ["pipe", "pipe", "pipe", "ipc"] });
+      const keepTail = (append: (bytes: Buffer) => void) => (chunk: Buffer | string) => {
         try {
-          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          stderrTail = Buffer.concat([stderrTail, bytes]).subarray(-4096);
+          append(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
         } catch { /* Diagnostics must never interfere with child execution. */ }
-      });
+      };
+      child.stdout?.on("data", keepTail(bytes => { outputTail = Buffer.concat([outputTail, bytes]).subarray(-4096); }));
+      child.stderr?.on("data", keepTail(bytes => { stderrTail = Buffer.concat([stderrTail, bytes]).subarray(-4096); }));
+      streamsClosed = new Promise(resolve => child!.once("close", () => resolve()));
       child.stdin?.on("error", () => {});
       await new Promise<void>((resolve, reject) => {
         child!.once("spawn", resolve);

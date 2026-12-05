@@ -193,7 +193,6 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     if (harness === undefined) return undefined;
     if (hasNativeChildPolicy(ctx?.sessionManager)) throw new Error("Native child policy cannot admit an external harness.");
     if (!harness.trim()) throw new Error(`Favorite tier "${slot}" harness must name an external profile.`);
-    if (process.env.HERDR_ENV !== "1") throw new Error("External harnesses require Herdr; no native fallback is performed.");
     if (shouldSuppressLeadReportInjection({ metadata: operationMetadataFromParams(params) })) {
       throw new Error("External harnesses do not support workflow-owned report suppression.");
     }

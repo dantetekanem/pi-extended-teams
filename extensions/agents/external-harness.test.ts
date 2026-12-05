@@ -76,7 +76,7 @@ async function submit(prompt: string, completion: unknown, report: unknown) {
 }
 
 describe("external Herdr harness transport", () => {
-  it.each(["agent_not_ready", "agent_blocked", "unrecognized", "malformed", "invalid-response"])("keeps CLI failures private while retaining whitelisted code: %s", async code => {
+  it.each(["agent_not_ready", "agent_blocked", "unrecognized", "malformed", "invalid-response"])("keeps failed pane capability probes private while choosing the process: %s", async code => {
     const f = await fixture();
     const secret = "https://auth.invalid/?code=private-code TOKEN=private-key";
     vi.mocked(execFile).mockImplementation((...args: unknown[]) => {
@@ -85,12 +85,12 @@ describe("external Herdr harness transport", () => {
         code === "malformed" ? secret : JSON.stringify({ error: { code, message: secret } }));
       return {} as ReturnType<typeof execFile>;
     });
-    const run = f.make({ transport: undefined });
+    const run = f.make({ transport: undefined, profile: { ...f.profile, command: path.join(f.cwd, "missing") } });
 
     const failure = await run.start().catch(error => error as Error);
 
-    const expectedCode = code.startsWith("agent_") ? code : "unknown";
-    expect(String(failure)).toContain(code === "invalid-response" ? "Invalid Herdr response" : expectedCode);
+    expect(String(failure)).toContain("ENOENT");
+    expect(run.isProcessTransport).toBe(true);
     expect(String(failure)).not.toContain(secret);
     expect(execFile).toHaveBeenCalledWith("herdr", ["pane", "current", "--current"],
       expect.objectContaining({ timeout: 5000, maxBuffer: 1024 * 1024 }), expect.any(Function));
@@ -191,13 +191,104 @@ describe("external Herdr harness transport", () => {
     await expect(run.result).resolves.toMatchObject({ content: "Actual report" });
   });
 
-  it("requires Herdr before creating a pane", async () => {
+  it("runs a direct child with the same prompt and exact headless argv without panes", async () => {
     const f = await fixture();
-    const run = f.make({ herdrEnv: false });
-    await expect(run.start()).rejects.toThrow(/Herdr/);
+    vi.mocked(process.kill).mockRestore();
+    const command = path.join(f.cwd, "fake-claude");
+    const script = `#!${process.execPath}
+const fs = require("fs");
+const prompt = fs.readFileSync(0, "utf8");
+const field = key => prompt.split("\\n").find(line => line.startsWith(key + ": ")).slice(key.length + 2);
+const marker = { runId: field("Run ID"), outcome: "succeeded" };
+const report = { ...marker, content: JSON.stringify({ args: process.argv.slice(2), prompt, cwd: process.cwd(), herdr: process.env.HERDR_ENV }), artifacts: [] };
+for (const [file, data] of [[field("Report file"), report], [field("Completion file"), marker]]) {
+  fs.writeFileSync(file + ".tmp", JSON.stringify(data), { mode: 0o600 }); fs.renameSync(file + ".tmp", file);
+}
+`;
+    await fs.writeFile(command, script, { mode: 0o700 });
+    const run = f.make({ herdrEnv: false, profile: { ...f.profile, command } });
+    await run.start();
+    const report = await run.result;
+    const output = JSON.parse(report.content);
+    expect(output.args).toEqual([...f.profile.args, "--print"]);
+    expect(JSON.parse(await fs.readFile(path.join(path.dirname(run.reportPath!), "launch.json"), "utf8"))).toMatchObject({ command, argv: output.args });
+    expect(output.cwd).toBe(await fs.realpath(f.cwd));
+    expect(output.herdr).toBeUndefined();
+    expect(output.prompt).toContain("Read the prompt file for your assignment");
     expect(f.calls).toEqual([]);
-    await expect(run.result).rejects.toThrow(/Herdr/);
+    await run.stop();
+  });
+
+  it("names an unrunnable command and retains startup diagnostics with no pane calls", async () => {
+    const f = await fixture();
+    const command = path.join(f.cwd, "missing");
+    const run = f.make({ herdrEnv: false, profile: { ...f.profile, command } });
+    await expect(run.start()).rejects.toThrow(command);
+    await expect(run.result).rejects.toThrow(/ENOENT/);
+    expect(JSON.parse(await fs.readFile(run.startupDiagnosticPath!, "utf8"))).toMatchObject({ command, code: "ENOENT", runId: "run-123" });
+    expect(f.calls).toEqual([]);
     await expect(run.stop()).resolves.toBeUndefined();
+  });
+
+  it("kills live process groups synchronously on exit and unregisters after cleanup", async () => {
+    const f = await fixture();
+    vi.mocked(process.kill).mockRestore();
+    const command = path.join(f.cwd, "fake-claude");
+    await fs.writeFile(command, `#!${process.execPath}\nsetInterval(() => {}, 1000);\n`, { mode: 0o700 });
+    const onSpy = vi.spyOn(process, "on");
+    const run = f.make({ herdrEnv: false, profile: { ...f.profile, command } });
+    await run.start();
+    const exitHook = onSpy.mock.calls.filter(([event]) => event === "exit").at(-1)?.[1] as (() => void) | undefined;
+    expect(exitHook).toBeDefined();
+    const killSpy = vi.spyOn(process, "kill");
+    exitHook!();
+    const signalCalls = killSpy.mock.calls.filter(([, signal]) => signal === "SIGKILL");
+    expect(signalCalls).toHaveLength(1);
+    expect(signalCalls[0][0]).toBeLessThan(0);
+    await run.stop();
+    const beforeSecondCall = killSpy.mock.calls.length;
+    expect(() => exitHook!()).not.toThrow();
+    expect(killSpy.mock.calls).toHaveLength(beforeSecondCall);
+    onSpy.mockRestore();
+    killSpy.mockRestore();
+    expect(f.calls).toEqual([]);
+  });
+
+  it("retains only the bounded stderr tail in the process-exit diagnostic", async () => {
+    const f = await fixture();
+    vi.mocked(process.kill).mockRestore();
+    const command = path.join(f.cwd, "fake-claude");
+    await fs.writeFile(command, `#!${process.execPath}\nprocess.stderr.write("x".repeat(5000) + "TAIL");\n`, { mode: 0o700 });
+    const run = f.make({ herdrEnv: false, profile: { ...f.profile, command } });
+    await run.start();
+    const failure = await run.result.then(() => new Error("Expected process exit failure"), error => error as Error);
+    expect(failure.message).toContain("External harness process exited without an explicit report.");
+    const match = failure.message.match(/Stderr: ([^ ]+)\./);
+    expect(match).not.toBeNull();
+    const tail = await fs.readFile(match![1]);
+    expect(tail).toHaveLength(4096);
+    expect(tail.toString().endsWith("TAIL")).toBe(true);
+    await run.stop();
+  });
+
+  it("fences an unconfirmed process stop, then kills the actual child group", async () => {
+    const f = await fixture();
+    const command = path.join(f.cwd, "fake-claude");
+    await fs.writeFile(command, `#!${process.execPath}\nsetInterval(() => {}, 1000);\n`, { mode: 0o700 });
+    const run = f.make({ herdrEnv: false, profile: { ...f.profile, command } });
+    await run.start();
+    vi.mocked(process.kill).mockImplementation((_pid, signal) => {
+      if (signal === "SIGKILL") throw Object.assign(new Error("denied"), { code: "EPERM" });
+      return true;
+    });
+    await expect(run.stop()).rejects.toThrow(/not confirmed/);
+    await expect(run.result).rejects.toThrow(/stopped/);
+    const group = vi.mocked(process.kill).mock.calls.find(([, signal]) => signal === "SIGKILL")![0];
+    expect(group).toBeLessThan(0);
+    vi.mocked(process.kill).mockRestore();
+    await expect(run.stop()).resolves.toBeUndefined();
+    expect(() => process.kill(group, 0)).toThrow(/ESRCH/);
+    expect(f.calls).toEqual([]);
   });
 
   it("persists pane before launch and passes literal argv without shell interpolation", async () => {

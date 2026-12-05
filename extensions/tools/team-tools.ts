@@ -193,7 +193,6 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     if (harness === undefined) return undefined;
     if (hasNativeChildPolicy(ctx?.sessionManager)) throw new Error("Native child policy cannot admit an external harness.");
     if (!harness.trim()) throw new Error(`Favorite tier "${slot}" harness must name an external profile.`);
-    if (process.env.HERDR_ENV !== "1") throw new Error("External harnesses require Herdr; no native fallback is performed.");
     if (shouldSuppressLeadReportInjection({ metadata: operationMetadataFromParams(params) })) {
       throw new Error("External harnesses do not support workflow-owned report suppression.");
     }
@@ -291,6 +290,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
   function spawnResolutionDetails(member: Member, params: any, resolved: ReturnType<typeof resolveModel>, extras: Record<string, any> = {}): Record<string, any> {
     return {
       ...memberResolutionDetails(member, params, extras),
+      lifecycleRunId: member.lifecycleRunId,
       modelSource: resolved.modelSource,
     };
   }
@@ -1214,7 +1214,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
       peerPlan: spawnOptions.peerPlan ?? formatPeerPlan(spawnOptions.nestedParent?.name ?? "team-lead", [
         ...teamConfig.members.filter(peer => peer.name !== "team-lead" && peer.isActive !== false),
         ...readQueue(safeTeamName).map(queued => queued.member),
-        { name: safeName, prompt: params.prompt, modelSlot },
+        { name: safeName, modelSlot },
       ]),
       color: role === "read" ? "cyan" : "blue",
       thinking: chosenThinking,
@@ -1491,7 +1491,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
           const names = mergedAgents.map((agent: any, index: number) => paths.sanitizeName(agent.name || generatedAgentName(index)));
           requireUniquePeerNames(names);
           const peerPlan = formatPeerPlan(binding.parent.name, mergedAgents.map((agent: any, index: number) => ({
-            name: names[index], prompt: agent.prompt, modelSlot: agent.model_slot,
+            name: names[index], modelSlot: agent.model_slot,
           })));
           const spawned: any[] = [];
           const failed: Array<{ name: string; error: string }> = [];
@@ -1581,7 +1581,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
           };
         }
         const peerPlan = formatPeerPlan("team-lead", mergedAgents.map((agent: any, index: number) => ({
-          name: names[index], prompt: agent.prompt, modelSlot: agent.model_slot,
+          name: names[index], modelSlot: agent.model_slot,
         })));
         const spawned: any[] = [];
         const failed: Array<{ name: string; error: string }> = [];

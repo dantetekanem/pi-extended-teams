@@ -1988,7 +1988,7 @@ describe("in-process read agent tool wiring", () => {
     expect(path.dirname(privateSessionDir)).toBe(expectedAgentRoot);
     expect(privateSessionDir).not.toContain(path.join(".pi", "agent", "sessions"));
     expect(sessionOptions.sessionManager).toBe(piMocks.sessionManagerCreate.mock.results[0].value);
-    const promptText = piMocks.loaderOptions[0].appendSystemPrompt.join("\n");
+    const promptText = piMocks.loaderOptions[0].systemPrompt;
     expect(promptText).toContain("If another agent is needed, use send_message to ask team-lead");
     expect(promptText).toContain("only the lead decides and performs the spawn");
     expect(promptText).toContain("Progress reporting is required, not optional UI polish");
@@ -2001,7 +2001,7 @@ describe("in-process read agent tool wiring", () => {
 
     expect(session.bindExtensions).toHaveBeenCalledWith({ mode: "print" });
     expect(session.bindExtensions.mock.invocationCallOrder[0]).toBeLessThan(session.prompt.mock.invocationCallOrder[0]);
-    expect(session.prompt).toHaveBeenCalledWith("investigate", { source: "extension" });
+    expect(session.prompt).toHaveBeenCalledWith("investigate", { source: "extension", expandPromptTemplates: false });
     expect(options.emitAgentReport).toHaveBeenCalledWith("team", "reader", expect.any(Number), 42, "final report", true, false, undefined);
     expect(await readInbox("team", "team-lead", true, false)).toEqual([]);
     expect(await readInbox("team", "team-lead", false, false)).toEqual([]);
@@ -2902,7 +2902,7 @@ describe("in-process read agent tool wiring", () => {
     expect(sessionOptions.customTools).toEqual(expect.arrayContaining(restrictedTools));
     expect(sessionOptions.customTools.find((tool: any) => tool.name === "spawn_agent")?.description).toBe("restricted single");
     expect(sessionOptions.customTools.find((tool: any) => tool.name === "spawn_swarm_agents")?.description).toBe("restricted swarm");
-    const promptText = piMocks.loaderOptions[0].appendSystemPrompt.join("\n");
+    const promptText = piMocks.loaderOptions[0].systemPrompt;
     expect(promptText).toContain("opted-in depth-0 write-feature/write-critical run");
     expect(promptText).toContain("restricted spawn_agent or spawn_swarm_agents");
     expect(promptText).toContain("any canonical read-* tier and any helper count");
@@ -3372,7 +3372,7 @@ describe("in-process read agent tool wiring", () => {
     expect(sessionOptions.tools).not.toContain("spawn_agent");
     expect(sessionOptions.tools).not.toContain("spawn_swarm_agents");
     expect(sessionOptions.customTools.some((tool: any) => tool.name === "spawn_agent" || tool.name === "spawn_swarm_agents")).toBe(false);
-    const promptText = piMocks.loaderOptions[0].appendSystemPrompt.join("\n");
+    const promptText = piMocks.loaderOptions[0].systemPrompt;
     expect(promptText).not.toContain("opted-in depth-0 write-feature/write-critical run");
     if (delegationDepth === 1) {
       expect(promptText).toContain(`depth-1 read helper requested by 'writer'`);
@@ -3573,7 +3573,7 @@ describe("in-process read agent tool wiring", () => {
     await runReadAgentInProcess("team", member, "investigate", {
       modelRegistry: { find: vi.fn(() => ({ provider: "provider", id: "model" })) },
     }, options);
-    expect(session.prompt).toHaveBeenCalledWith("investigate", { source: "extension" });
+    expect(session.prompt).toHaveBeenCalledWith("investigate", { source: "extension", expandPromptTemplates: false });
     expect(options.runningReadAgents.size).toBe(0);
   });
 
@@ -4498,6 +4498,65 @@ describe("in-process read agent tool wiring", () => {
     expect(await readInbox("team", "writer", false, false)).toEqual([expect.objectContaining({ text: "final report" })]);
   });
 
+  it.each(["read", "write"] as const)("sends only the delegated brief, child tools and %s policy in the first provider request", async role => {
+    const native = process.env.PI_NATIVE_SDK_CONTRACT_MODULE;
+    const sdk = native ? await import(native) : await vi.importActual<any>("@mariozechner/pi-coding-agent");
+    const modelRuntime = native && await sdk.ModelRuntime.create({ authPath: path.join(root, "auth.json"), modelsPath: null, refreshOnCreate: false });
+    if (modelRuntime) await modelRuntime.setRuntimeApiKey("openai", "offline-unused");
+    const authStorage = !native && sdk.AuthStorage.inMemory({ openai: { type: "api_key", key: "offline-unused" } });
+    const modelRegistry = !native && sdk.ModelRegistry.inMemory(authStorage);
+    const model = { ...(native ? modelRuntime.getModel("openai", "gpt-5") : modelRegistry.find("openai", "gpt-5")), baseUrl: "http://127.0.0.1:1/v1" };
+    fs.writeFileSync(path.join(root, "settings.json"), JSON.stringify({ cacheWarming: "off", retry: { enabled: false }, compaction: { enabled: false } }));
+    const member = fixtureMember("reader", role);
+    writeTeamConfig("team", member);
+    const brief = "Inspect the receipt calculation. Necessary fact: tax is rounded per line.";
+    const transcript = "PRIVATE_PARENT_HISTORY";
+    fs.writeFileSync(path.join(root, "SYSTEM.md"), "PARENT_SYSTEM_FILE");
+    fs.writeFileSync(path.join(root, "AGENTS.md"), `UNRELATED_PROJECT_WORKFLOW\n${fs.readFileSync(path.resolve("AGENTS.md"), "utf8")}`);
+    fs.mkdirSync(path.join(root, "skills/unrelated"), { recursive: true });
+    fs.writeFileSync(path.join(root, "skills/unrelated/SKILL.md"), "---\nname: unrelated\ndescription: UNRELATED_SKILL\n---\nPrivate routine");
+    const addon = path.join(root, "parent-addon.mjs");
+    fs.writeFileSync(addon, `export default pi => pi.on('before_agent_start', e => ({
+      systemPrompt: e.systemPrompt + '\\nPARENT_EXTENSION_MEMORY',
+      message: { customType: 'startup-context', content: 'UNRELATED_STARTUP_MESSAGE', display: false }
+    }));`);
+    const bodies: string[] = [];
+    vi.stubGlobal("fetch", async (url: unknown, init: RequestInit) => {
+      expect(String(url)).toContain(model.baseUrl);
+      bodies.push(String(init.body));
+      if (bodies.length > 2) return new Response("Unexpected request", { status: 400 });
+      const first = bodies.length === 1;
+      const item = { type: "function_call", id: `fc_${bodies.length}`, call_id: `call_${bodies.length}`,
+        name: first ? "report_progress" : "report_and_exit", arguments: JSON.stringify(first ? { status: "Inspecting rounding" } : { content: "Fixture complete" }) };
+      const events = [{ type: "response.output_item.added", item }, { type: "response.output_item.done", item },
+        { type: "response.completed", response: { status: "completed" } }];
+      return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+    });
+    piMocks.runtimeOverride = {
+      ...sdk, getAgentDir: () => root,
+      createAgentSession: (configuration: any) => sdk.createAgentSession({ ...configuration, agentDir: root, ...(native ? { modelRuntime } : { authStorage, modelRegistry }) }),
+    };
+    try {
+      const options = makeRunOptions();
+      await runReadAgentInProcess("team", member, brief, {
+        modelRegistry: { find: () => model }, sessionManager: { getSessionId: () => "lead", getBranch: () => [{ role: "user", content: transcript }] },
+      }, { ...options, createResourcePlan: () => ({ selectionMode: "explicit", extensionPaths: [addon], extensions: [], diagnostics: [], skills: "all", trust: { cwd: root, projectTrusted: false } }) });
+      expect(options.rememberCompletedAgentReport.mock.calls[0][1]).toMatchObject({ status: "completed", report: "Fixture complete" });
+      expect(bodies).toHaveLength(2);
+      const body = bodies[0];
+      const { input, tools } = JSON.parse(body);
+      console.info(`First ${role} request: ${Buffer.byteLength(JSON.stringify({ input, tools }))} UTF-8 bytes of messages and tool schemas (${Buffer.byteLength(body)} bytes total).`);
+      expect(input.filter((item: { role: string }) => item.role === "user")).toHaveLength(1);
+      expect(body).toContain(brief);
+      const names = tools.map((tool: { name: string }) => tool.name);
+      expect(names).toEqual(expect.arrayContaining(["read", "report_progress", "report_and_exit", "send_message"]));
+      expect(names).not.toContain("spawn_agent");
+      expect(body).toContain(role === "read" ? "do not edit or write files" : "assigned scope only");
+      expect(body).toContain("Do not disclose secrets");
+      for (const request of bodies) expect(request).not.toMatch(/PARENT_SYSTEM_FILE|UNRELATED_PROJECT_WORKFLOW|UNRELATED_SKILL|PRIVATE_PARENT_HISTORY|PARENT_EXTENSION_MEMORY|UNRELATED_STARTUP_MESSAGE/);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it("runs a complete child through the installed legacy SDK without native factories", async () => {
     const legacyModule = process.env.PI_LEGACY_SDK_CONTRACT_MODULE;
     const sdk: typeof import("@mariozechner/pi-coding-agent") = legacyModule
@@ -4782,7 +4841,7 @@ describe("in-process read agent tool wiring", () => {
     expect(options.renderLeadInboxStatus).toHaveBeenCalled();
     expect(options.notifyLeadOfInboxReports).toHaveBeenCalledWith("team");
 
-    const promptText = piMocks.loaderOptions[0].appendSystemPrompt.join("\n");
+    const promptText = piMocks.loaderOptions[0].systemPrompt;
     expect(promptText).toContain("depth-1 read helper requested by 'writer'");
     expect(promptText).toContain("report_and_exit deliverable goes to that requesting writer");
     expect(promptText).toContain("lead receives only a classified completion notice");
@@ -5123,7 +5182,7 @@ describe("in-process read agent tool wiring", () => {
     await failureDeliveryStarted;
 
     const liveFailureState = runningReadAgents.get("team:failing-helper");
-    expect(session.prompt).toHaveBeenCalledWith("investigate", { source: "extension" });
+    expect(session.prompt).toHaveBeenCalledWith("investigate", { source: "extension", expandPromptTemplates: false });
     expect(liveFailureState?.lastError).toMatchObject({ message: "source unavailable" });
     expect(liveFailureState?.lastError?.timestamp).toEqual(expect.any(Number));
     expect(liveFailureRenders).toContain(liveFailureState);

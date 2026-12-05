@@ -63,6 +63,7 @@ async function setup(parentRun?: string) {
     reject = no;
   });
   const control = {
+    isProcessTransport: false,
     reportPath: path.join(root, "external", "report.json"),
     startupDiagnosticPath: undefined as string | undefined,
     start: vi.fn(async () => {}),
@@ -107,6 +108,17 @@ async function setup(parentRun?: string) {
 }
 
 describe("external agent ownership and reports", () => {
+  it("refuses messages in words for the process transport", async () => {
+    const f = await setup();
+    f.control.isProcessTransport = true;
+    const work = f.launch();
+    await vi.waitFor(() => expect(f.control.start).toHaveBeenCalled());
+    expect(f.states.get("test:reader")?.acceptingMessages).toBe(false);
+    await expect(sendMessageToRunningReadAgent(f.states.get("test:reader"), "hello")).rejects.toThrow("Cannot send message to reader: agent is finishing.");
+    f.fail(new Error("test complete"));
+    await work;
+  });
+
   it("notifies the user and transfers the same run and claims to the lower tier only after external stop", async () => {
     const f = await setup();
     f.member.externalHarness!.nativeFallback = { modelSlot: "read-collect", model: "openai/test-model", thinking: "high" };
@@ -197,7 +209,7 @@ describe("external agent ownership and reports", () => {
     expect(f.member).toMatchObject({ role: "write", modelSlot: "write-system" });
     expect(f.options.notifyFallback).toHaveBeenCalledWith(expect.stringMatching(/write-critical.*write-system/));
     expect(createAgentSession.mock.calls[0][0]).toMatchObject({ model: { provider: "openai", id: "test-model" }, thinkingLevel: "high" });
-    expect(session.prompt).toHaveBeenCalledWith(expect.stringContaining("Inspect source"), { source: "extension" });
+    expect(session.prompt).toHaveBeenCalledWith(expect.stringContaining("Inspect source"), { source: "extension", expandPromptTemplates: false });
     const [report] = await reports.listStoredTeamReportEvents("test");
     expect(report.report).toContain("Native fallback completed");
     expect(f.options.emitAgentReport).toHaveBeenCalledOnce();

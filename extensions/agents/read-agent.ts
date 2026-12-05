@@ -1110,12 +1110,19 @@ export async function runReadAgentInProcess(
       projectTrusted: resourcePlan!.trust.projectTrusted,
     });
     const nativeExtensions = createNativeExtensionFactories(piRuntimeApi, resourcePlan?.extensionPaths ?? []);
+    // Selected extensions supply tools, not the lead's persona, memories or startup messages.
+    // A registered host policy owns its child-specific system instructions and guards instead.
+    const childSystemPrompt = [...rolePrompt, `Working directory: ${member.cwd}`].join("\n\n");
+    const isolatePrompt: ExtensionFactory = pi => {
+      pi.on("before_agent_start", () => ({ systemPrompt: childSystemPrompt }));
+    };
     const loader = prepared?.resourceLoader ?? new DefaultResourceLoader({
       eventBus: childEventBus, cwd: member.cwd, agentDir, settingsManager: childSettingsManager,
       noExtensions: true, additionalExtensionPaths: [...resourcePlan!.extensionPaths],
       // Named builtin descriptors exist only on capable hosts; legacy SDK types accept functions only.
-      extensionFactories: [...mandatoryFactories, ...nativeExtensions] as ExtensionFactory[],
-      noSkills: false, appendSystemPrompt: rolePrompt,
+      extensionFactories: [...mandatoryFactories, ...nativeExtensions, isolatePrompt] as ExtensionFactory[],
+      noContextFiles: true, systemPrompt: childSystemPrompt, appendSystemPrompt: [],
+      noSkills: false, // Keep explicitly requested skills available without advertising their catalog.
     });
     if (!prepared) await loader.reload();
 
@@ -1265,9 +1272,25 @@ export async function runReadAgentInProcess(
     // Guard the request boundary too: older Agent loops have no turn-stop hook.
     if (session.agent) {
       const previous = session.agent.transformContext;
+      let initialRequest = true;
       session.agent.transformContext = async (messages, signal) => {
         if (submittedFinalReport) throw new Error("Agent already submitted its final report.");
-        return previous ? previous(messages, signal) : messages;
+        const result = previous ? await previous(messages, signal) : messages;
+        if (prepared) return result;
+        // Project the startup prefix on replay too, or the next tool turn would bring it back.
+        const firstReply = initialRequest ? -1 : result.findIndex(message => message.role === "assistant");
+        const startup = firstReply < 0 ? result : result.slice(0, firstReply);
+        const assignment = startup.find(message => message.role === "user" && (
+          message.content === prompt || (Array.isArray(message.content) && message.content.length === 1 &&
+            message.content[0].type === "text" && message.content[0].text === prompt)
+        ));
+        if (!assignment) {
+          if (!initialRequest) return result; // The SDK may have compacted the initial exchange.
+          throw new Error("Child startup context did not contain the assigned brief.");
+        }
+        initialRequest = false;
+        // Newer SDKs carry the tool declarations in a system message, older ones separately.
+        return [...startup.filter(message => String(message.role) === "system"), assignment, ...result.slice(startup.length)];
       };
     }
     // Hosts capture these public hooks when a prompt starts. Never abort from the reporting tool.
@@ -1522,7 +1545,7 @@ export async function runReadAgentInProcess(
       const initialWakeGeneration = readAgentWakeGeneration(state);
       const initialOperation = await runReadAgentSessionOperation(
         state,
-        () => session.prompt(prompt, { source: "extension" as any }),
+        () => session.prompt(prompt, { source: "extension" as any, expandPromptTemplates: false }),
       );
       refreshReadAgentStats(state, session);
       if (initialOperation.interrupted) {

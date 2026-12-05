@@ -2114,6 +2114,39 @@ describe("extension integration", () => {
       setup.restoreEnv();
     }
   });
+  it('routes parent RPC controls to the admitted child, never a stale lifecycle or the lead', async () => {
+    const setup = await setupExtension({ PI_TEAMS_PARENT_CONTROLS: '1' });
+    try {
+      const ctx = makeCtx(setup.root, 'parent-controls');
+      ctx.mode = 'rpc';
+      const requests: string[] = [];
+      let next = Promise.withResolvers<string | undefined>();
+      Object.assign(ctx.ui, { input: (_title: string, receipt: string) => { requests.push(receipt); return next.promise; } });
+      for (const handler of setup.eventHandlers.get('session_start') ?? []) await handler({}, ctx);
+      writeFavoriteLevels(setup.root);
+      const spawn = await setup.tools.get('spawn_agent')!.execute('spawn', { name: 'reader', prompt: 'Read', cwd: setup.root, model_slot: 'read-review' }, new AbortController().signal, undefined, ctx);
+      const lifecycle = spawn.details.lifecycleRunId;
+      expect(lifecycle).toEqual(expect.any(String));
+      const act = async (action: string, run = lifecycle) => {
+        const current = next;
+        next = Promise.withResolvers<string | undefined>();
+        current.resolve(JSON.stringify({ name: 'reader', lifecycle: run, action, text: 'Check storage', requestId: 'request' }));
+        await vi.waitFor(() => expect(requests).toHaveLength(2));
+        requests.shift();
+        return JSON.parse(requests[0]!);
+      };
+      expect(await act('stop', 'replaced')).toMatchObject({ error: expect.stringContaining('no longer active') });
+      expect(await act('message')).toMatchObject({ message: 'Message sent to reader.' });
+      const messages = await (await import('../src/utils/messaging.js')).readInbox('session-parent-controls', 'reader', false, false);
+      expect(messages.some(message => message.text === 'Check storage')).toBe(true);
+      expect(await act('interrupt')).toMatchObject({ message: expect.stringContaining('reader') });
+      expect(await act('stop')).toMatchObject({ message: 'Stopped reader.' });
+      expect(await act('stop')).toMatchObject({ error: expect.stringContaining('no longer active') });
+      expect(ctx.shutdown).not.toHaveBeenCalled();
+      next.resolve(undefined);
+    } finally { setup.restoreEnv(); }
+  });
+
   it("selects an active tmux writer in live navigation and interrupts it without stopping it", async () => {
     const setup = await setupExtension();
     try {

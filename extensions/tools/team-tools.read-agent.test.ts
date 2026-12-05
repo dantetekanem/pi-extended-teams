@@ -25,6 +25,7 @@ import * as sourceIdentity from "../../src/results/source-identity.js";
 import { checkpointId, checkpointPath, retireCheckpoint, saveCheckpoint, type SpecialistCheckpoint } from "../../src/results/specialist-checkpoint";
 import { claimFiles } from "../../src/utils/claims";
 import * as continuationRecipients from "../../src/results/continuation-recipient";
+import { createExternalHarnessRun } from "../agents/external-harness";
 import * as externalProfiles from "../../src/utils/external-harness-config";
 
 type RegisteredTool = {
@@ -354,9 +355,9 @@ describe("public agent spawn tools", () => {
     expect(harness.shutdownTeammate).not.toHaveBeenCalled();
   });
 
-  it.each(["outside Herdr", "native checks", "workflow", "missing profile"])("rejects an unusable harness tier before admission: %s", async failure => {
-    configureTierHarness();
-    if (failure === "outside Herdr") vi.stubEnv("HERDR_ENV", "");
+  it.each(["1", ""].flatMap(herdr => ["native checks", "workflow", "missing profile", "nested read", "unknown slot"].map(failure => [herdr, failure])))
+  ("rejects an unusable harness tier before admission (HERDR_ENV=%s): %s", async (herdr, failure) => {
+    configureTierHarness(); vi.stubEnv("HERDR_ENV", herdr);
     if (failure === "missing profile") {
       vi.mocked(externalProfiles.resolveExternalHarness).mockImplementation(() => {
         throw new Error("External harness profile missing");
@@ -364,13 +365,16 @@ describe("public agent spawn tools", () => {
     }
     const harness = registerTools();
     const params = {
-      name: "critical", prompt: "Work", model_slot: "write-critical",
+      name: "critical", prompt: "Work", model_slot: failure === "unknown slot" ? "unknown" : "write-critical",
       ...(failure === "native checks" ? { checks: [{ name: "check", command: "true", timeoutSeconds: 1 }] } : {}),
       ...(failure === "workflow" ? { metadata: { workflowRunId: "workflow" } } : {}),
+      ...(failure === "nested read" ? { allow_nested_read_agents: true } : {}),
     };
-
-    await expect(harness.tools.get("spawn_agent")!.execute("invalid", params, new AbortController().signal, undefined, makeCtx())).rejects.toThrow(/harness|Herdr/i);
-
+    const message = failure === "unknown slot" ? `spawn_agent requires a model_slot intent tier: ${FAVORITE_MODEL_SLOTS.join(", ")}. Unconfigured tiers inherit the current lead model and thinking; see README.md for examples.`
+      : failure === "workflow" ? "External harnesses do not support workflow-owned report suppression."
+      : failure === "missing profile" ? "External harness profile missing"
+      : `External harnesses do not support ${failure === "native checks" ? "checks" : "allow_nested_read_agents"}.`;
+    await expect(harness.tools.get("spawn_agent")!.execute("invalid", params, new AbortController().signal, undefined, makeCtx())).rejects.toThrow(message);
     expect(harness.runReadAgentInProcess).not.toHaveBeenCalled();
     expect(teams.teamExists("session-test-session")).toBe(false);
   });
@@ -452,13 +456,42 @@ describe("public agent spawn tools", () => {
     expect(harness.runReadAgentInProcess).toHaveBeenCalledOnce();
   });
 
-  it("rejects grouped external spawns and non-Herdr requests before creating a team", async () => {
-    configureTierHarness("read-review"); const harness = registerTools();
+  it.each(["1", ""])("rejects grouped external spawns before creating a team (HERDR_ENV=%s)", async herdr => {
+    configureTierHarness("read-review"); vi.stubEnv("HERDR_ENV", herdr); const harness = registerTools();
     const params = { prompt: "Inspect", model_slot: "read-review" };
-    await expect(harness.tools.get("spawn_swarm_agents")!.execute("external", { agents: [params], completion_group: { delivery: "all-settled" } }, new AbortController().signal, undefined, makeCtx())).rejects.toThrow(/external|harness/i);
-    vi.stubEnv("HERDR_ENV", "");
-    await expect(harness.tools.get("spawn_agent")!.execute("external", params, new AbortController().signal, undefined, makeCtx())).rejects.toThrow(/Herdr/);
+    await expect(harness.tools.get("spawn_swarm_agents")!.execute("external", { agents: [params], completion_group: { delivery: "all-settled" } }, new AbortController().signal, undefined, makeCtx())).rejects.toThrow("External harnesses do not support completion_group.");
     expect(teams.teamExists("session-test-session")).toBe(false);
+  });
+
+  it("routes an external favorite slot outside Herdr to the external runner", async () => {
+    configureTierHarness("read-review"); vi.stubEnv("HERDR_ENV", "");
+    const command = path.join(root, "fake-claude");
+    fs.writeFileSync(command, `#!${process.execPath}
+const fs = require("fs");
+const prompt = fs.readFileSync(0, "utf8");
+const field = key => prompt.split("\\n").find(line => line.startsWith(key + ": ")).slice(key.length + 2);
+const marker = { runId: field("Run ID"), outcome: "succeeded" };
+for (const [file, data] of [[field("Report file"), { ...marker, content: "Process report", artifacts: [] }], [field("Completion file"), marker]]) {
+  fs.writeFileSync(file + ".tmp", JSON.stringify(data), { mode: 0o600 }); fs.renameSync(file + ".tmp", file);
+}
+`, { mode: 0o700 });
+    vi.mocked(externalProfiles.resolveExternalHarness).mockReturnValue({ name: "claude-review", kind: "claude", command, args: [], instructions: "Read source" });
+    const pane = vi.fn(async () => { throw new Error("unexpected pane"); });
+    let reportContent: string | undefined;
+    const external = vi.fn(async (_team: string, member: Member, prompt: string) => {
+      const run = createExternalHarnessRun({ profile: member.externalHarness!, cwd: member.cwd, prompt, runId: member.lifecycleRunId!, agentName: "external", transport: { call: pane } });
+      try { await run.start(); reportContent = (await run.result).content; } finally {
+        await run.stop();
+        if (run.reportPath) fs.rmSync(path.dirname(run.reportPath), { recursive: true, force: true });
+      }
+    }); const harness = registerTools({ runExternalAgent: external });
+    const response = await harness.tools.get("spawn_agent")!.execute("external", { name: "external", prompt: "Inspect", model_slot: "read-review" }, new AbortController().signal, undefined, makeCtx());
+    expect(response.details.mode).toBe("external-harness");
+    expect(external).toHaveBeenCalledOnce();
+    await expect(external.mock.results[0].value).resolves.toBeUndefined();
+    expect(reportContent).toBe("Process report");
+    expect(pane).not.toHaveBeenCalled();
+    expect(harness.runReadAgentInProcess).not.toHaveBeenCalled();
   });
 
   it.each(["single", "single-writer", "swarm", "trusted"])("continues with fresh identity and current authority through %s", async mode => {

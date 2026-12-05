@@ -42,7 +42,7 @@ export async function runExternalAgent(
     status: "starting",
     recentEvents: [],
     lastActivityAt: Date.now(),
-    latestProgress: `Starting ${profile.kind} in Herdr`,
+    latestProgress: `Starting ${profile.kind}`,
     acceptingMessages: true,
     teardownState: "active",
     finished: new Promise<void>(resolve => { resolveFinished = resolve; }),
@@ -170,9 +170,11 @@ export async function runExternalAgent(
     await runtime.writeRuntimeStatus(teamName, member.name, runId, { startedAt: state.startedAt, ready: false, currentAction: "starting" });
     if (state.stopRequested || !isCurrent()) return;
     await control.start();
+    if (control.isProcessTransport) state.acceptingMessages = false;
     if (state.stopRequested || !isCurrent()) return;
     state.status = "working";
-    state.latestProgress = `${profile.kind} in Herdr; awaiting explicit report`;
+    if (control.isProcessTransport) state.moveToHerdr = undefined;
+    state.latestProgress = `${profile.kind}${control.isProcessTransport ? "" : " in Herdr"}; awaiting explicit report`;
     await runtime.writeRuntimeStatus(teamName, member.name, runId, { ready: true, currentAction: "working", lastHeartbeatAt: Date.now() });
     state.heartbeatTimer = setInterval(() => {
       if (!state.stopRequested && isCurrent()) void runtime.writeRuntimeStatus(teamName, member.name, runId, { lastHeartbeatAt: Date.now() }).catch(() => {});

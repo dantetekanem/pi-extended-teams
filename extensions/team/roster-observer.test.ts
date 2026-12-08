@@ -240,6 +240,37 @@ describe("roster observer root bus", () => {
     expect(readDiskState).toHaveBeenCalledTimes(4);
   });
 
+  it("retries a failed initial disk read for an adopted idle team and stops once ready", async () => {
+    vi.useFakeTimers();
+    const readDiskState = vi.fn(async (name: string) => disk(name))
+      .mockRejectedValueOnce(new SyntaxError("Partial config.json write"));
+    const { observer, host, context, setTeam, snapshot } = harness(undefined, { readDiskState, reconcileIntervalMs: 500 });
+    const pushes = vi.fn();
+    host.events.on(ROSTER_CHANGED_EVENT, pushes);
+    observer.attach(host, context);
+    observer.activate();
+    setTeam("team");
+    await observer.reconcileNow();
+    const partial = snapshot();
+    expect(readDiskState).toHaveBeenCalledExactlyOnceWith("team");
+    expect(partial).toMatchObject({ teamName: "team", completeness: "partial", counts: { outstanding: 0 } });
+    pushes.mockClear();
+
+    await vi.advanceTimersByTimeAsync(499);
+    expect(readDiskState).toHaveBeenCalledTimes(1);
+    expect(pushes).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(readDiskState).toHaveBeenCalledTimes(2);
+    expect(snapshot()).toMatchObject({ completeness: "ready", counts: { outstanding: 0 }, revision: partial.revision + 1 });
+    expect(pushes).toHaveBeenCalledExactlyOnceWith({
+      version: ROSTER_SNAPSHOT_VERSION, sessionId: "root", teamName: "team", revision: partial.revision + 1,
+    });
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(readDiskState).toHaveBeenCalledTimes(2);
+    expect(pushes).toHaveBeenCalledTimes(1);
+  });
+
   it("discards obsolete reads across re-attachment and A→B→A switches without losing recent history", async () => {
     const old = deferred<RosterDiskState>();
     const firstA = deferred<RosterDiskState>();

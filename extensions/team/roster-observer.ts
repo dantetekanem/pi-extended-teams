@@ -456,17 +456,17 @@ export function createRosterObserver(options: CreateRosterObserverOptions) {
 
   const shouldPoll = () => {
     if (!activated || !team || !attached()) return false;
+    if (!diskCache) return true;
     // Inspect the full disk cache, not only the bounded public snapshot.
-    if (diskCache?.fences.size || diskCache?.legacyQueued.length) return true;
+    if (diskCache.fences.size || diskCache.legacyQueued.length) return true;
     const localRuns = new Set<string>();
     for (const agent of options.runningReadAgents.values()) {
       if (agent.teamName !== team || agent.name === "team-lead" || agent.teardownState === "finalized") continue;
       if (agent.externalControl || agent.teardownState === "quarantined" || agent.teardownState === "persistence_failed") return true;
       localRuns.add(agent.runId);
     }
-    return !!diskCache?.members.some(member => member.agentType !== "lead" && member.name !== "team-lead"
-      && (!member.lifecycleRunId || !localRuns.has(member.lifecycleRunId)))
-      || (!diskCache && !!committed?.counts.outstanding);
+    return diskCache.members.some(member => member.agentType !== "lead" && member.name !== "team-lead"
+      && (!member.lifecycleRunId || !localRuns.has(member.lifecycleRunId)));
   };
   const schedulePoll = () => {
     if (!shouldPoll()) {

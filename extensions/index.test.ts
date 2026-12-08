@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
+import { EventEmitter } from "node:events";
+import { ROSTER_CHANGED_EVENT, ROSTER_SNAPSHOT_REQUEST_EVENT, type RosterChangedEvent, type RosterSnapshotRequest } from "../src/orchestration/types";
 import os from "node:os";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
@@ -40,7 +42,7 @@ function makeCtx(cwd: string, sessionId = "test-session") {
 
 async function setupExtension(
   env: Record<string, string | undefined> = {},
-  options: { withSendMessage?: boolean } = {}
+  options: { withSendMessage?: boolean; createEventBus?: () => ReturnType<typeof createRosterTestBus>["events"] } = {}
 ) {
   vi.resetModules();
   const originalEnv = { ...process.env };
@@ -166,7 +168,7 @@ async function setupExtension(
     on: vi.fn((name: string, handler: Function) => {
       eventHandlers.set(name, [...(eventHandlers.get(name) || []), handler]);
     }),
-    events: {
+    events: options.createEventBus?.() ?? {
       on: vi.fn((name: string, handler: Function) => {
         const target = name.startsWith("pi-") ? extensionEventHandlers : eventHandlers;
         target.set(name, [...(target.get(name) || []), handler]);
@@ -242,6 +244,208 @@ function writeFavoriteLevels(root: string, settings: Record<string, unknown> = {
     },
   }));
 }
+
+
+function createRosterTestBus() {
+  const emitter = new EventEmitter();
+  const events = {
+    on(name: string, handler: (payload: any) => void) {
+      emitter.on(name, handler);
+      return () => { emitter.off(name, handler); };
+    },
+    emit(name: string, payload: unknown) { emitter.emit(name, payload); },
+  };
+  const pushes: RosterChangedEvent[] = [];
+  events.on(ROSTER_CHANGED_EVENT, event => pushes.push(event));
+  function pull(sessionId: string) {
+    const request: RosterSnapshotRequest = { version: 1, sessionId };
+    events.emit(ROSTER_SNAPSHOT_REQUEST_EVENT, request);
+    return request.result;
+  }
+  return { events, pushes, pull };
+}
+
+async function setupRosterTest(sessionId: string) {
+  const buses: ReturnType<typeof createRosterTestBus>[] = [];
+  const setup = await setupExtension({}, { createEventBus: () => {
+    const bus = createRosterTestBus();
+    buses.push(bus);
+    return bus.events;
+  } });
+  const ctx = { ...makeCtx(setup.root, sessionId), mode: "rpc", hasUI: false, ui: undefined };
+  writeFavoriteLevels(setup.root);
+  for (const handler of setup.eventHandlers.get("session_start") ?? []) await handler({}, ctx);
+  const close = async () => {
+    try {
+      for (const handler of setup.eventHandlers.get("session_shutdown") ?? []) await handler({ reason: "quit" }, ctx);
+    } finally { setup.restoreEnv(); }
+  };
+  return { setup, ctx, buses, close };
+}
+
+describe("lead roster event bus", () => {
+  it("publishes a headless baseline and answers only exact-version, same-session requests synchronously", async () => {
+    const sessionId = "roster-headless";
+    const { buses: [bus], close } = await setupRosterTest(sessionId);
+    try {
+      expect(bus.pushes).toEqual([{ version: 1, sessionId, teamName: null, revision: 1 }]);
+      expect(bus.pull(sessionId)).toEqual({
+        version: 1, sessionId, teamName: null, revision: 1, observedAt: expect.any(Number), completeness: "ready",
+        counts: { active: 0, queued: 0, stopping: 0, attention: 0, pendingAdmissions: 0, outstanding: 0 },
+        entries: [], truncated: false, recent: [],
+      });
+      for (const invalid of [{ version: 2, sessionId }, { version: 1, sessionId: "other" }]) {
+        const request = { ...invalid, result: "untouched" };
+        bus.events.emit(ROSTER_SNAPSHOT_REQUEST_EVENT, request);
+        expect(request.result).toBe("untouched");
+      }
+    } finally { await close(); }
+    expect(bus.pull(sessionId)).toBeUndefined();
+  });
+
+  it("leaves detached buses silent and publishes one fresh baseline on a retained reload", async () => {
+    const sessionId = "roster-reload";
+    const { setup, ctx, buses, close } = await setupRosterTest(sessionId);
+    const [old] = buses;
+    try {
+      setup.readAgentMock.runReadAgentInProcess.mockImplementation((teamName, member, _prompt, _ctx, options) => {
+        options.runningReadAgents.set(options.readAgentKey(teamName, member.name), {
+          teamName, name: member.name, runId: member.lifecycleRunId, startedAt: member.joinedAt,
+          lastActivityAt: member.joinedAt, recentEvents: [], tokensUsed: 0, status: "thinking",
+        });
+      });
+      await setup.tools.get("spawn_agent")!.execute("start", {
+        name: "reader", prompt: "Stay available", model_slot: "read-review",
+      }, new AbortController().signal, undefined, ctx);
+      const [team, member, , , options] = setup.readAgentMock.runReadAgentInProcess.mock.calls[0]!;
+      const state = options.runningReadAgents.get(options.readAgentKey(team, member.name));
+      const reloaded = await setup.reloadFresh(ctx, () => {}, async () => {
+        const prior = old.pushes.length;
+        state.latestProgress = "Work during reload";
+        options.renderReadAgentStatus();
+        options.emitAgentReport(team, "other", Date.now(), 0, "Private contents", true, true);
+        expect(old.pull(sessionId)).toBeUndefined();
+        expect(old.pushes).toHaveLength(prior);
+      });
+      const next = buses[1];
+      expect(reloaded.staleAccesses).toEqual([]);
+      expect(old.pull(sessionId)).toBeUndefined();
+      expect(next.pushes).toHaveLength(1);
+      expect(next.pull(sessionId)).toMatchObject({
+        teamName: team, counts: { active: 1, pendingAdmissions: 0 },
+        entries: [{ runId: member.lifecycleRunId, progress: "Work during reload" }],
+      });
+      const oldPushCount = old.pushes.length;
+      const stopped = await setup.tools.get("stop_teammate")!.execute("stop", { agent_name: member.name },
+        new AbortController().signal, undefined, reloaded.ctx);
+      expect(stopped.details.stopped).toBe(true);
+      await vi.waitFor(() => expect(next.pull(sessionId)?.recent).toMatchObject([{
+        runId: member.lifecycleRunId, status: "cancelled", outcome: "cancelled",
+      }]));
+      expect(old.pushes).toHaveLength(oldPushCount);
+    } finally { await close(); }
+  });
+
+  it("tracks public admissions and turns accepted queue entries into redacted terminal history", async () => {
+    const sessionId = "roster-queue";
+    const { setup, ctx, buses: [bus], close } = await setupRosterTest(sessionId);
+    let releaseModel!: () => void;
+    const modelGate = new Promise<void>(resolve => { releaseModel = resolve; });
+    let finish!: () => void;
+    const running = new Promise<void>(resolve => { finish = resolve; });
+    try {
+      writeFavoriteLevels(setup.root, { readAgents: { maxConcurrent: 1, queueOverflow: true } });
+      ctx.modelRegistry.getAvailable.mockImplementationOnce(async () => {
+        await modelGate;
+        return [{ provider: "provider", id: "model" }];
+      });
+      setup.readAgentMock.runReadAgentInProcess.mockReturnValueOnce(running);
+      const spawn = (name: string) => setup.tools.get("spawn_agent")!.execute(name, {
+        name, prompt: "private assignment text", model_slot: "read-review",
+      }, new AbortController().signal, undefined, ctx);
+      const busy = spawn("busy");
+      await vi.waitFor(() => expect(ctx.modelRegistry.getAvailable).toHaveBeenCalled());
+      expect(bus.pull(sessionId)?.counts.pendingAdmissions).toBe(1);
+      releaseModel();
+      await busy;
+      const first = await spawn("cancel-me");
+      const second = await spawn("fail-me");
+      const queued = bus.pull(sessionId)!;
+      expect(queued.counts).toMatchObject({ pendingAdmissions: 0, queued: 2 });
+      expect(queued.entries.filter(entry => entry.kind === "queued").map(entry => entry.queueId).sort())
+        .toEqual([first.details.queueId, second.details.queueId].sort());
+      const transitions: Array<ReturnType<typeof bus.pull>> = [];
+      const unsubscribe = bus.events.on(ROSTER_CHANGED_EVENT, () => transitions.push(bus.pull(sessionId)));
+      const cancelled = await setup.tools.get("stop_teammate")!.execute("stop", { agent_name: "cancel-me" },
+        new AbortController().signal, undefined, ctx);
+      unsubscribe();
+      expect(cancelled.details.queued).toBe(true);
+      expect(transitions).toHaveLength(1);
+      expect(transitions[0]?.entries.some(entry => entry.queueId === first.details.queueId)).toBe(false);
+      expect(transitions[0]?.recent).toMatchObject([{ queueId: first.details.queueId, status: "cancelled" }]);
+      vi.spyOn(setup.teams, "addMember").mockRejectedValueOnce(new Error("private admission error"));
+      finish();
+      await vi.waitFor(() => expect(bus.pull(sessionId)?.recent).toHaveLength(2));
+      const settled = bus.pull(sessionId)!;
+      expect(settled.counts).toMatchObject({ queued: 0, pendingAdmissions: 0 });
+      expect(settled.recent).toEqual(expect.arrayContaining([
+        expect.objectContaining({ queueId: first.details.queueId, outcome: "cancelled", status: "cancelled" }),
+        expect.objectContaining({ queueId: second.details.queueId, outcome: "failed", status: "failed" }),
+      ]));
+      expect(JSON.stringify([queued, settled])).not.toMatch(/private admission error|private assignment text/);
+    } finally { releaseModel(); finish(); await close(); }
+  });
+
+  it("keeps in-flight private prompt-build work off the public roster", async () => {
+    const sessionId = "roster-private";
+    const { setup, buses: [bus], close } = await setupRosterTest(sessionId);
+    try {
+      let duringLaunch: ReturnType<typeof bus.pull>;
+      setup.readAgentMock.runReadAgentInProcess.mockImplementation((teamName, member, _prompt, _ctx, options) => {
+        const key = options.readAgentKey(teamName, member.name);
+        options.runningReadAgents.set(key, { teamName, name: member.name, runId: member.lifecycleRunId });
+        duringLaunch = bus.pull(sessionId);
+        options.runningReadAgents.delete(key);
+      });
+      bus.events.emit("pi-prompt:prompt-build:start", { teamName: "prompt-build-private", prompts: ["secret assignment"] });
+      await vi.waitFor(() => expect(duringLaunch).toMatchObject({
+        teamName: null, counts: { active: 0, pendingAdmissions: 0, outstanding: 0 }, entries: [], recent: [],
+      }));
+      expect(bus.pushes).toHaveLength(1);
+    } finally { await close(); }
+  });
+
+  it("loads the exact public report after commit and does not duplicate its live run in recent", async () => {
+    const sessionId = "roster-report";
+    const { setup, ctx, buses: [bus], close } = await setupRosterTest(sessionId);
+    try {
+      await setup.tools.get("spawn_agent")!.execute("start", {
+        name: "reader", prompt: "Inspect", model_slot: "read-review",
+      }, new AbortController().signal, undefined, ctx);
+      const [team, member, , , options] = setup.readAgentMock.runReadAgentInProcess.mock.calls[0]!;
+      const key = options.readAgentKey(team, member.name);
+      options.runningReadAgents.set(key, {
+        teamName: team, name: member.name, runId: member.lifecycleRunId, startedAt: member.joinedAt,
+        lastActivityAt: member.joinedAt, recentEvents: [], tokensUsed: 0, status: "working",
+      });
+      const paths = await import("../src/utils/paths.js");
+      fs.writeFileSync(paths.reportEventsPath(team), JSON.stringify([{
+        id: "durable-report", teamName: team, agentName: member.name, role: "read", status: "completed",
+        result: { runId: member.lifecycleRunId, outcome: "succeeded" }, createdAt: Date.now(),
+        summary: "Checks passed.", report: "Private report body.",
+      }]));
+      await setup.teams.removeMember(team, member.name);
+      options.emitAgentReport(team, member.name, member.joinedAt, 0, "Private report body.", true, true);
+      expect(bus.pull(sessionId)).toMatchObject({ entries: [{ runId: member.lifecycleRunId }], recent: [] });
+      options.runningReadAgents.delete(key);
+      options.renderReadAgentStatus();
+      await vi.waitFor(() => expect(bus.pull(sessionId)).toMatchObject({ entries: [], recent: [{
+        id: member.lifecycleRunId, runId: member.lifecycleRunId, status: "completed", outcome: "succeeded", summary: "Checks passed.",
+      }] }));
+      expect(JSON.stringify(bus.pull(sessionId))).not.toContain("Private report body.");
+    } finally { await close(); }
+  });
+});
 
 describe("extension integration", () => {
   beforeEach(() => {

@@ -17,6 +17,120 @@ export interface OrchestrationOperationMetadata {
   metadata?: Record<string, any>;
 }
 
+export const ROSTER_SNAPSHOT_VERSION = 1 as const;
+export const ROSTER_SNAPSHOT_REQUEST_EVENT = "pi-extended-teams:roster-snapshot-request" as const;
+export const ROSTER_CHANGED_EVENT = "pi-extended-teams:roster-changed" as const;
+
+export type RosterCompleteness = "ready" | "partial";
+export type RosterEntryKind = "active" | "queued" | "stopping" | "attention";
+export type RosterEntrySource = "in-process" | "external-harness" | "terminal" | "queue" | "fence";
+export type RosterEntryPhase = ActiveAgentPhase | "queued" | "dead";
+export type RosterErrorClass = "stalled" | "quarantined"
+  | "persistence-failed" | "runtime-error" | "dead" | "corrupt-fence";
+
+export interface RosterContextUsage {
+  tokens: number | null;
+  contextWindow: number;
+  percent: number | null;
+}
+
+export interface RosterAgentEntry {
+  /** Assignment identity: a lifecycle run, queue ID, or otherwise unbound fence. */
+  id: string;
+  runId?: string;
+  queueId?: string;
+  name: string;
+  role: string;
+  source: RosterEntrySource;
+  kind: RosterEntryKind;
+  phase: RosterEntryPhase;
+  health: ReturnType<typeof projectAgentStatus>["health"] | "queued";
+  model?: string;
+  modelSlot?: string;
+  thinking?: string;
+  parentAgentName?: string;
+  parentRunId?: string;
+  groupId?: string;
+  activeToolName?: string;
+  /** Explicit progress only; single line, bounded to 120 characters. */
+  progress?: string;
+  progressUpdatedAt?: number;
+  awaitingReply?: boolean;
+  blockedBy?: "fence" | "capacity";
+  /** Stable classification, never a raw error. */
+  errorClass?: RosterErrorClass;
+  startedAt?: number;
+  queuedAt?: number;
+  lastActivityAt?: number;
+  tokensUsed?: number;
+  contextUsage?: RosterContextUsage;
+}
+
+export type RosterTerminalStatus = "completed" | "failed" | "cancelled";
+export type RosterTerminalOutcome = "succeeded" | "blocked" | "failed" | "cancelled";
+
+export interface RosterTerminalEntry {
+  /** Lifecycle run ID, queue identity, or durable report ID. */
+  id: string;
+  runId?: string;
+  queueId?: string;
+  name: string;
+  role: string;
+  status: RosterTerminalStatus;
+  outcome?: RosterTerminalOutcome;
+  /** Explicit summary only; single line, bounded to 160 characters. */
+  summary?: string;
+  model?: string;
+  modelSlot?: string;
+  thinking?: string;
+  parentAgentName?: string;
+  parentRunId?: string;
+  groupId?: string;
+  startedAt?: number;
+  completedAt: number;
+  elapsedMs?: number;
+  tokensUsed?: number;
+}
+
+export interface RosterCounts {
+  active: number;
+  queued: number;
+  stopping: number;
+  attention: number;
+  /** In-flight top-level spawn admissions (may briefly overlap newly committed entries until the spawn call settles). */
+  pendingAdmissions: number;
+  /** Active + queued + stopping + pending admissions; excludes attention. */
+  outstanding: number;
+}
+
+export interface RosterSnapshot {
+  version: typeof ROSTER_SNAPSHOT_VERSION;
+  sessionId: string;
+  teamName: string | null;
+  revision: number;
+  observedAt: number;
+  completeness: RosterCompleteness;
+  counts: RosterCounts;
+  entries: RosterAgentEntry[];
+  truncated: boolean;
+  recent: RosterTerminalEntry[];
+}
+
+/** Sent on the root event bus; a matching observer fills result synchronously. */
+export interface RosterSnapshotRequest {
+  version: typeof ROSTER_SNAPSHOT_VERSION;
+  sessionId: string;
+  result?: RosterSnapshot;
+}
+
+/** Invalidation notice; consumers can query the committed snapshot synchronously. */
+export interface RosterChangedEvent {
+  version: typeof ROSTER_SNAPSHOT_VERSION;
+  sessionId: string;
+  teamName: string | null;
+  revision: number;
+}
+
 export type TeammateHealth = "lead" | ReturnType<typeof projectAgentStatus>["health"];
 
 export interface TeammateObservation {

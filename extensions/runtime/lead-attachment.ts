@@ -62,6 +62,7 @@ export function registerLeadAttachment(pi: ExtensionAPI, createOwner: () => Team
     readAgentKey: (...args) => execution().taskTools.readAgentKey(...args),
     getTeamName: () => execution().taskTools.getTeamName(),
     interruptTeammate: name => execution().taskTools.interruptTeammate!(name),
+    onAgentStopped: (...args) => execution().taskTools.onAgentStopped?.(...args),
     cancelQueuedAgent: (...args) => execution().taskTools.cancelQueuedAgent!(...args),
     shutdownTeammate: (...args) => execution().taskTools.shutdownTeammate(...args),
   });

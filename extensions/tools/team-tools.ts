@@ -3,6 +3,7 @@ import { Type } from "@sinclair/typebox";
 import { StringEnum } from "../internal/schema";
 import { isTeamsDebugEnabled, teamDebugLogPath, writeTeamsDebugEvent } from "../internal/debug";
 import { getCurrentQualifiedModel, getModelSelectionState, requireQualifiedKnownModel } from "../internal/model-selection";
+import { getSupportedThinkingLevels } from "../../src/utils/thinking-levels";
 import { getPiSessionId } from "../internal/session-files";
 import { createSessionContextReference, removeSessionContextReference } from "../internal/session-context-reference";
 import * as paths from "../../src/utils/paths";
@@ -11,7 +12,7 @@ import * as teams from "../../src/utils/teams";
 import * as runtime from "../../src/utils/runtime";
 import * as messaging from "../../src/utils/messaging";
 import * as writeQueue from "../../src/utils/write-queue";
-import { FAVORITE_MODEL_SLOTS, canonicalPersistedModelSlot, isFavoriteModelSlot, loadSettings, normalizeFavoriteModelSlot, requireFavoriteModelLevel, resolveModel, roleForFavoriteModelSlot, type AgentRole, type CanonicalFavoriteModelSlot } from "../../src/utils/settings";
+import { FAVORITE_MODEL_SLOTS, canonicalPersistedModelSlot, isFavoriteModelSlot, loadSettings, normalizeFavoriteModelSlot, roleForFavoriteModelSlot, type AgentRole, type CanonicalFavoriteModelSlot } from "../../src/utils/settings";
 import type { Member } from "../../src/utils/models";
 import { normalizeCheckPolicy } from "../../src/results/check-policy";
 import { normalizeRepairPolicy } from "../../src/results/repair-policy";
@@ -34,6 +35,7 @@ import {
   type LifecycleTombstoneLock,
 } from "../../src/utils/lifecycle-tombstone";
 import { isEligibleNestedReadParent, NESTED_READ_MODEL_SLOTS, type NestedReadModelSlot } from "../runtime/nested-read-agents";
+import { reduceSessionModelPolicy, resolveSessionModelSlot } from "../team/session-model-policy";
 import {
   createPendingChildController,
   type ParentRunIdentity,
@@ -119,13 +121,27 @@ interface SpawnTeammateOptions {
   allowNestedReadAgents?: boolean;
 }
 
+interface ResolvedSpawnModel {
+  model: string | null;
+  thinking: Member["thinking"] | null;
+  modelSource: "session" | "favorite-slot" | "current" | "none";
+}
+
+interface EffectiveSpawnResolution {
+  settings: ReturnType<typeof loadSettings>;
+  modelSlot: CanonicalFavoriteModelSlot;
+  role: AgentRole;
+  resolved: ResolvedSpawnModel;
+  chosenModel: string;
+  chosenThinking: Member["thinking"];
+}
 interface QueuedReadSpawn {
   id: string;
   teamName: string;
   member: Member;
   prompt: string;
   params: any;
-  resolved: ReturnType<typeof resolveModel>;
+  resolved: EffectiveSpawnResolution["resolved"];
   ctx: any;
   requestedAt: number;
   nameReservationId?: string;
@@ -187,9 +203,16 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     return slot;
   }
 
+  function sessionModelPolicy(ctx: any, settings: ReturnType<typeof loadSettings>) {
+    return reduceSessionModelPolicy(ctx?.sessionManager?.getEntries?.() ?? [], settings.allowedModelChoices ?? []);
+  }
+
   function externalHarnessForSpawn(params: any, ctx: any) {
     const slot = requireSpawnLevel(params, "spawn_agent");
-    const harness = loadSettings().favoriteModels[slot]?.harness;
+    const settings = loadSettings();
+    // A confirmed session pair runs natively and replaces the favorite's harness binding.
+    if (resolveSessionModelSlot(sessionModelPolicy(ctx, settings), slot, settings.allowedModelChoices ?? [])) return undefined;
+    const harness = settings.favoriteModels[slot]?.harness;
     if (harness === undefined) return undefined;
     if (hasNativeChildPolicy(ctx?.sessionManager)) throw new Error("Native child policy cannot admit an external harness.");
     if (!harness.trim()) throw new Error(`Favorite tier "${slot}" harness must name an external profile.`);
@@ -202,20 +225,56 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     return resolveExternalHarness(harness, { modelSlot: slot });
   }
 
-  function configuredFavoriteModelForSpawn(params: any, ctx: any, context = "spawn_agent"): string | undefined {
-    const slot = requireSpawnLevel(params, context);
-    if (externalHarnessForSpawn(params, ctx)) return undefined;
+  async function resolveEffectiveSpawnModel(
+    params: any,
+    ctx: any,
+    context: string,
+    nested = false,
+  ): Promise<EffectiveSpawnResolution> {
+    const modelSlot = nested
+      ? requireNestedReadSpawnLevel(params, context)
+      : requireSpawnLevel(params, context);
     const settings = loadSettings({ projectDir: params.cwd || ctx.cwd });
-    const configured = settings.favoriteModels[slot];
-    if (configured?.model && configured.thinking) return configured.model;
-
+    const role = roleForFavoriteModelSlot(modelSlot);
+    const policy = sessionModelPolicy(ctx, settings);
+    const sessionPair = resolveSessionModelSlot(policy, modelSlot, settings.allowedModelChoices ?? []);
     const currentModel = getCurrentQualifiedModel(ctx);
-    if (!currentModel) {
-      throw new Error(
-        `${context} could not resolve model_slot "${slot}": it is not configured and the current lead session has no model.`
-      );
+    const configuredFavorite = settings.favoriteModels[modelSlot];
+    let resolved: ResolvedSpawnModel;
+    if (sessionPair) {
+      resolved = { model: sessionPair.model, thinking: sessionPair.thinking, modelSource: "session" };
+    } else if (configuredFavorite?.model && configuredFavorite.thinking) {
+      resolved = {
+        model: configuredFavorite.model,
+        thinking: configuredFavorite.thinking as Member["thinking"],
+        modelSource: "favorite-slot",
+      };
+    } else {
+      if (!currentModel) {
+        throw new Error(`${context} could not resolve model_slot "${modelSlot}": it is not configured and the current lead model is unavailable.`);
+      }
+      if (!ctx.thinkingLevel) {
+        throw new Error(`${context} could not resolve model_slot "${modelSlot}": it is not configured and the current lead thinking level is unavailable.`);
+      }
+      resolved = { model: currentModel, thinking: ctx.thinkingLevel, modelSource: "current" };
     }
-    return currentModel;
+    const { availableModels } = await getModelSelectionState(ctx, ctx.cwd, [resolved.model, currentModel].filter(Boolean) as string[]);
+    const chosenModel = requireQualifiedKnownModel(resolved.model ?? undefined, availableModels, "resolved model");
+    if (!chosenModel) throw new Error(`${context} could not resolve model_slot "${modelSlot}".`);
+    const chosenThinking = resolved.thinking as Member["thinking"];
+    if (sessionPair) {
+      const registeredModel = availableModels.find(candidate => `${candidate.provider}/${candidate.model}` === chosenModel);
+      if (!registeredModel || !getSupportedThinkingLevels(registeredModel).includes(sessionPair.thinking)) {
+        throw new Error(`Thinking level "${sessionPair.thinking}" is not available for ${chosenModel}.`);
+      }
+    }
+    return { settings, modelSlot, role, resolved, chosenModel, chosenThinking };
+  }
+
+  async function configuredFavoriteModelForSpawn(params: any, ctx: any, context = "spawn_agent"): Promise<string | undefined> {
+    requireSpawnLevel(params, context);
+    if (externalHarnessForSpawn(params, ctx)) return undefined;
+    return (await resolveEffectiveSpawnModel(params, ctx, context)).chosenModel;
   }
 
   function requireNestedReadSpawnLevel(params: any, context: string): NestedReadModelSlot {
@@ -267,27 +326,31 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     };
   }
 
-  function queuedResolutionDetails(safeTeamName: string, queued: writeQueue.QueuedWriteSpawn, params: any, extras: Record<string, any> = {}): Record<string, any> {
+  async function queuedResolutionDetails(safeTeamName: string, queued: writeQueue.QueuedWriteSpawn, params: any, ctx: any, extras: Record<string, any> = {}): Promise<Record<string, any>> {
+    const effective = await resolveEffectiveSpawnModel(
+      { model_slot: queued.modelSlot, cwd: queued.cwd },
+      ctx,
+      `Queued writer ${queued.name}`,
+    );
     const category = queued.category ?? null;
-    const level = requireFavoriteModelLevel(loadSettings({ projectDir: queued.cwd }), queued.modelSlot);
     return {
       agentId: `${queued.name}@${safeTeamName}`,
       role: "write",
-      requestedRole: isFavoriteModelSlot(params.model_slot) ? roleForFavoriteModelSlot(params.model_slot) : level.role,
+      requestedRole: isFavoriteModelSlot(params.model_slot) ? roleForFavoriteModelSlot(params.model_slot) : effective.role,
       resolvedRole: "write",
       requestedCategory: params.category ?? null,
       category,
       resolvedCategory: category,
       requestedModelSlot: canonicalPersistedModelSlot(params.model_slot) ?? null,
-      modelSlot: level.slot,
-      model: level.model,
-      thinking: level.thinking,
-      modelSource: "queued",
+      modelSlot: effective.modelSlot,
+      model: effective.chosenModel,
+      thinking: effective.chosenThinking,
+      modelSource: effective.resolved.modelSource,
       ...extras,
     };
   }
 
-  function spawnResolutionDetails(member: Member, params: any, resolved: ReturnType<typeof resolveModel>, extras: Record<string, any> = {}): Record<string, any> {
+  function spawnResolutionDetails(member: Member, params: any, resolved: EffectiveSpawnResolution["resolved"], extras: Record<string, any> = {}): Record<string, any> {
     return {
       ...memberResolutionDetails(member, params, extras),
       modelSource: resolved.modelSource,
@@ -872,7 +935,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     member: Member,
     prompt: string,
     params: any,
-    resolved: ReturnType<typeof resolveModel>,
+    resolved: EffectiveSpawnResolution["resolved"],
     ctx: any,
     nameReservationId?: string,
     signal?: AbortSignal,
@@ -956,9 +1019,30 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
             const config = await teams.readConfig(teamName);
             assertPending();
             if (config.members.some(member => member.name === queued.member.name)) throw new Error(`A teammate named ${queued.member.name} already exists.`);
-            if (activeAgentCount(teamName, role, true) >= capacity.maxConcurrent) continue;
+            const launchCtx = options.isHostAttached
+              ? options.getSessionCtx?.() ?? queued.ctx
+              : queued.ctx;
+            if (queued.member.externalHarness) {
+              if (!externalHarnessForSpawn(queued.params, launchCtx)) {
+                throw new Error(`Queued agent ${queued.member.name} was queued for external harness "${queued.member.externalHarness.name}", but a confirmed session model mapping now covers its tier. Spawn it again to use the session mapping.`);
+              }
+              const currentSettings = loadSettings({ projectDir: queued.member.cwd });
+              const currentCapacity = role === "write" ? currentSettings.writeAgents : currentSettings.readAgents;
+              if (activeAgentCount(teamName, role, true) >= currentCapacity.maxConcurrent) continue;
+            } else {
+              const effective = await resolveEffectiveSpawnModel(
+                queued.params,
+                launchCtx,
+                `Queued agent ${queued.member.name}`,
+                queued.member.delegationDepth === 1,
+              );
+              const currentCapacity = role === "write" ? effective.settings.writeAgents : effective.settings.readAgents;
+              if (activeAgentCount(teamName, role, true) >= currentCapacity.maxConcurrent) continue;
+              queued.member.model = effective.chosenModel;
+              queued.member.thinking = effective.chosenThinking;
+            }
             queued.member.joinedAt = Date.now();
-            await startReadAgentMember(teamName, queued.member, queued.prompt, queued.ctx,
+            await startReadAgentMember(teamName, queued.member, queued.prompt, launchCtx,
               queued.nameReservationId, false, queued.pendingChildAcceptance, assertPending, queued.signal,
               () => { queued.launchCommitted = true; });
             removeQueuedReadSpawnById(teamName, queued.id, false);
@@ -1134,7 +1218,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
         const queuePosition = queuedItems.findIndex(item => item.id === queued.id) + 1;
         return {
           content: [{ type: "text", text: `Write teammate ${safeName} is already queued at position ${queuePosition}.` }],
-          details: queuedResolutionDetails(safeTeamName, queued, params, { queued: true, queueId: queued.id, queuePosition, existing: true, idempotent: true }),
+          details: await queuedResolutionDetails(safeTeamName, queued, params, ctx, { queued: true, queueId: queued.id, queuePosition, existing: true, idempotent: true }),
         };
       }
     }
@@ -1167,33 +1251,18 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
       }
     }
 
-    const settings = loadSettings({ projectDir: cwd });
-    const modelSlot = spawnOptions.nestedParent
-      ? requireNestedReadSpawnLevel(params, `Nested read agent ${safeName}`)
-      : requireSpawnLevel(params, `Agent ${safeName}`);
-    const role: AgentRole = roleForFavoriteModelSlot(modelSlot);
-    const configuredFavorite = settings.favoriteModels[modelSlot];
-    const requestedFavoriteModel = configuredFavorite?.model && configuredFavorite.thinking ? configuredFavorite.model : undefined;
-    const currentModel = getCurrentQualifiedModel(ctx);
-    const { availableModels } = externalHarness ? { availableModels: [] } : await getModelSelectionState(ctx, ctx.cwd, [teamConfig.defaultModel, requestedFavoriteModel, currentModel].filter(Boolean) as string[]);
-    const resolved = externalHarness ? { model: null, thinking: null, modelSource: "none" as const } : resolveModel(settings, {
-      role,
-      modelSlot,
-      explicitModel: null,
-      explicitThinking: null,
-      teamDefaultModel: teamConfig.defaultModel,
-      currentModel,
-      currentThinking: ctx.thinkingLevel,
-    });
-
-    const chosenModel = externalHarness ? undefined : requireQualifiedKnownModel(resolved.model ?? undefined, availableModels, "resolved model");
-    if (!externalHarness && !chosenModel) {
-      throw new Error(
-        `Agent ${safeName} could not resolve model_slot "${modelSlot}": it is not configured and neither the team nor current lead session has a model.`
-      );
-    }
-
-    const chosenThinking = (externalHarness ? undefined : resolved.thinking ?? ctx.thinkingLevel ?? null) as Member["thinking"];
+    const spawnContext = spawnOptions.nestedParent ? `Nested read agent ${safeName}` : `Agent ${safeName}`;
+    const effective = externalHarness
+      ? undefined
+      : await resolveEffectiveSpawnModel(params, ctx, spawnContext, !!spawnOptions.nestedParent);
+    const settings = effective?.settings ?? loadSettings({ projectDir: cwd });
+    const modelSlot = effective?.modelSlot ?? (spawnOptions.nestedParent
+      ? requireNestedReadSpawnLevel(params, spawnContext)
+      : requireSpawnLevel(params, spawnContext));
+    const role: AgentRole = effective?.role ?? roleForFavoriteModelSlot(modelSlot);
+    const resolved: ResolvedSpawnModel = effective?.resolved ?? { model: null, thinking: null, modelSource: "none" };
+    const chosenModel = effective?.chosenModel;
+    const chosenThinking = effective?.chosenThinking as Member["thinking"];
     const debugLogPath = role === "write" && isTeamsDebugEnabled(settings) ? teamDebugLogPath(safeTeamName) : undefined;
 
     const member: Member = {
@@ -1303,13 +1372,14 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
           return;
         }
 
-        if (params.default_model || params.model || params.thinking || params.role) {
+        if (["default_model", "model", "thinking", "role"].some(field => hasOwnParam(params, field))) {
           throw new Error("ensure_team must use default_model_slot only; direct model, thinking, or role is not allowed.");
         }
-        const level = requireFavoriteModelLevel(loadSettings({ projectDir: ctx.cwd }), params.default_model_slot || "read-review");
-        const { availableModels } = await getModelSelectionState(ctx, ctx.cwd, [level.model]);
-        const defaultModel = requireQualifiedKnownModel(level.model, availableModels, "default_model_slot");
-        if (!defaultModel) throw new Error(`Favorite level ${level.slot} resolved to unavailable model ${level.model}.`);
+        const defaultModel = await configuredFavoriteModelForSpawn(
+          { model_slot: params.default_model_slot || "read-review", cwd: ctx.cwd },
+          ctx,
+          "ensure_team",
+        );
         const result = await teams.ensureTeam({
           name: safeTeamName,
           sessionId: "local-session",
@@ -1375,7 +1445,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     externalHarnessForSpawn(params, ctx);
     params = { ...params, checkpoint: createCheckpointAssignment(params.checkpoint, params.prompt, params.continue_from)?.policy };
     const name = paths.sanitizeName(params.continue_from === undefined ? params.name || generatedAgentName() : freshContinuationName(params.name || "agent"));
-    const sessionDefaultModel = configuredFavoriteModelForSpawn(params, ctx);
+    const sessionDefaultModel = await configuredFavoriteModelForSpawn(params, ctx);
     const sessionName = await ensureCurrentSessionAgentGroup(ctx, sessionDefaultModel);
     const result = await spawnTeammate({
       ...params,
@@ -1545,9 +1615,9 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
           if (merged.continue_from !== undefined) merged.name = freshContinuationName(merged.name || "agent", JSON.stringify([sessionId, _toolCallId, index, merged.continue_from]));
           return merged;
         });
-        const defaultModel = configuredFavoriteModelForSpawn(mergedAgents[0], ctx, "spawn_swarm_agents");
+        const defaultModel = await configuredFavoriteModelForSpawn(mergedAgents[0], ctx, "spawn_swarm_agents");
         for (let index = 0; index < mergedAgents.length; index += 1) {
-          configuredFavoriteModelForSpawn(mergedAgents[index], ctx, `spawn_swarm_agents agent ${mergedAgents[index].name || index + 1}`);
+          await configuredFavoriteModelForSpawn(mergedAgents[index], ctx, `spawn_swarm_agents agent ${mergedAgents[index].name || index + 1}`);
         }
         const sessionName = await ensureCurrentSessionAgentGroup(ctx, defaultModel);
         const names = mergedAgents.map((agent: any, index: number) => paths.sanitizeName(agent.name || (groupPolicy

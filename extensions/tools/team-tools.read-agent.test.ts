@@ -13,6 +13,7 @@ import * as messaging from "../../src/utils/messaging.js";
 import type { Member } from "../../src/utils/models.js";
 import type { RunningReadAgent } from "../runtime/types.js";
 import { ACCEPTED_FAVORITE_MODEL_SLOTS, FAVORITE_MODEL_SLOTS } from "../../src/utils/settings.js";
+import { SESSION_MODEL_POLICY_ENTRY_TYPE } from "../team/session-model-policy.js";
 import { readLifecycleTombstone } from "../../src/utils/lifecycle-tombstone.js";
 import { NESTED_READ_MODEL_SLOTS } from "../runtime/nested-read-agents.js";
 import { closePersistedRecipient } from "../team/recipient-closure.js";
@@ -82,14 +83,28 @@ function writeFavoriteLevels() {
   });
 }
 
+function lockedSessionModelPolicy(pair: { model: string; thinking: string }, overrides: Record<string, { model: string; thinking: string }> = {}) {
+  return [{
+    type: "custom",
+    customType: SESSION_MODEL_POLICY_ENTRY_TYPE,
+    data: {
+      version: 1,
+      action: "set",
+      mapping: Object.fromEntries(FAVORITE_MODEL_SLOTS.map(slot => [slot, overrides[slot] ?? pair])),
+    },
+  }];
+}
+
 function makeCtx() {
   return {
     cwd: root,
     sessionManager: {
       getSessionId: vi.fn(() => "test-session"),
       buildContextEntries: vi.fn((): any[] => []),
+      getEntries: vi.fn((): any[] => []),
     },
     model: { provider: "provider", id: "model" },
+    thinkingLevel: "high",
     modelRegistry: {
       getAvailable: vi.fn(async () => [{ provider: "provider", id: "model" }]),
       find: vi.fn(() => ({ provider: "provider", id: "model" })),
@@ -279,6 +294,22 @@ describe("public agent spawn tools", () => {
     await harness.tools.get("spawn_agent")!.execute("native", { name: "native", prompt: "Work", model_slot: "write-feature" }, new AbortController().signal, undefined, makeCtx());
     expect(external).not.toHaveBeenCalled();
     expect(harness.runReadAgentInProcess).toHaveBeenCalledOnce();
+  });
+
+  it("runs a harness-bound tier natively with its confirmed session pair", async () => {
+    const sessionPair = { model: "session/model", thinking: "xhigh" };
+    externalProfile();
+    writeGlobalSettings({ allowedModelChoices: [sessionPair], favoriteModels: { "write-critical": { harness: "claude-review" } } });
+    const external = vi.fn(async () => {});
+    const harness = registerTools({ runExternalAgent: external });
+    const ctx: any = makeCtx();
+    ctx.sessionManager.getEntries.mockReturnValue(lockedSessionModelPolicy(sessionPair));
+    ctx.modelRegistry.getAvailable.mockResolvedValue([{ provider: "session", id: "model", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } }]);
+
+    const result = await harness.tools.get("spawn_agent")!.execute("session", { name: "critical", prompt: "Work", model_slot: "write-critical" }, new AbortController().signal, undefined, ctx);
+
+    expect(external).not.toHaveBeenCalled();
+    expect(result.details).toMatchObject({ model: "session/model", thinking: "xhigh", modelSource: "session" });
   });
 
   it.each(["public", "nested"])("rejects harness overrides at every %s tool boundary before admission", async scope => {
@@ -1508,6 +1539,36 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
     });
   });
 
+  it("uses the locked session pair for ensure_team defaults", async () => {
+    const sessionPair = { model: "session/model", thinking: "xhigh" };
+    writeGlobalSettings({ allowedModelChoices: [sessionPair] });
+    const harness = registerTools();
+    const ctx: any = makeCtx();
+    ctx.sessionManager.getEntries.mockReturnValue(lockedSessionModelPolicy(sessionPair));
+    ctx.modelRegistry.getAvailable.mockResolvedValue([
+      { provider: "provider", id: "model", reasoning: true },
+      { provider: "session", id: "model", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } },
+    ]);
+
+    await harness.emitAsync("pi-extended-teams:orchestration-request", {
+      requestId: "ensure-session", type: "ensure_team",
+      params: { team_name: "session-policy-team", default_model_slot: "read-review" }, ctx,
+    });
+
+    expect((await teams.readConfig("session-policy-team")).defaultModel).toBe("session/model");
+
+
+    await harness.emitAsync("pi-extended-teams:orchestration-request", {
+      requestId: "ensure-direct-empty", type: "ensure_team",
+      params: { team_name: "direct-empty-team", default_model_slot: "read-review", model: "" }, ctx,
+    });
+    expect(harness.piEventEmit).toHaveBeenCalledWith("pi-extended-teams:orchestration-response", expect.objectContaining({
+      requestId: "ensure-direct-empty",
+      ok: false,
+      error: expect.stringContaining("must use default_model_slot only"),
+    }));
+  });
+
   it("canonicalizes persisted legacy model slots when reusing an existing member", async () => {
     const { runReadAgentInProcess, emitAsync, piEventEmit } = registerTools();
     const ctx = makeCtx();
@@ -1555,11 +1616,12 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
     expect((await teams.readConfig("session-test-session")).members.find((member) => member.name === "writer")?.modelSlot).toBe("writing-hard");
   });
 
-  it("canonicalizes legacy requested slots when reusing a queued write", async () => {
-    writeFavoriteLevels();
+  it("canonicalizes legacy requested slots and re-resolves queued writers from the current policy", async () => {
+    writeGlobalSettings({ favoriteModels: {} });
     const { runReadAgentInProcess, emitAsync, piEventEmit } = registerTools();
-    const ctx = makeCtx();
-    teams.createTeam("session-test-session", "test-session", "lead-agent", "Pi session agents", "provider/model");
+    const ctx: any = makeCtx();
+    ctx.thinkingLevel = "high";
+    teams.createTeam("session-test-session", "test-session", "lead-agent", "Pi session agents", "provider/team-default");
     await writeQueue.enqueueWriteSpawn("session-test-session", {
       name: "writer",
       prompt: "continue queued work",
@@ -1589,7 +1651,9 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
         idempotent: true,
         requestedModelSlot: "write-system",
         modelSlot: "write-system",
-        modelSource: "queued",
+        model: "provider/model",
+        thinking: "high",
+        modelSource: "current",
         role: "write",
       }),
     }));
@@ -1726,6 +1790,95 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
     );
   });
 
+
+  it("does not substitute a team default when an unconfigured tier has no lead model", async () => {
+    writeGlobalSettings({ favoriteModels: {} });
+    const { emitAsync, piEventEmit, runReadAgentInProcess } = registerTools();
+    const ctx: any = makeCtx();
+    ctx.model = undefined;
+    ctx.thinkingLevel = "high";
+    teams.createTeam("named-team", "test-session", "lead-agent", "Named team", "provider/team-default");
+
+    await emitAsync("pi-extended-teams:orchestration-request", {
+      requestId: "missing-lead-model",
+      type: "spawn_teammate_once",
+      params: { team_name: "named-team", name: "reader", prompt: "inspect", cwd: root, model_slot: "read-review" },
+      ctx,
+    });
+
+    expect(piEventEmit).toHaveBeenCalledWith("pi-extended-teams:orchestration-response", expect.objectContaining({
+      requestId: "missing-lead-model",
+      ok: false,
+      error: expect.stringContaining("current lead model is unavailable"),
+    }));
+    expect(runReadAgentInProcess).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when an unconfigured tier has no lead thinking level", async () => {
+    writeGlobalSettings({ favoriteModels: {} });
+    const { tools, runReadAgentInProcess } = registerTools();
+    const ctx: any = makeCtx();
+    ctx.thinkingLevel = undefined;
+
+    await expect(tools.get("spawn_agent")!.execute("missing-lead-thinking", {
+      name: "reader", prompt: "inspect", cwd: root, model_slot: "read-review",
+    }, new AbortController().signal, undefined, ctx)).rejects.toThrow("current lead thinking level is unavailable");
+
+    expect(runReadAgentInProcess).not.toHaveBeenCalled();
+  });
+
+  it("uses a locked session pair before a global favorite", async () => {
+    const sessionPair = { model: "session/model", thinking: "xhigh" };
+    writeGlobalSettings({
+      allowedModelChoices: [sessionPair],
+      favoriteModels: { "read-review": { model: "provider/model", thinking: "low" } },
+    });
+    const { tools, runReadAgentInProcess } = registerTools();
+    const ctx: any = makeCtx();
+    ctx.sessionManager.getEntries.mockReturnValue(lockedSessionModelPolicy(sessionPair));
+    ctx.modelRegistry.getAvailable.mockResolvedValue([
+      { provider: "provider", id: "model", reasoning: true },
+      { provider: "session", id: "model", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } },
+    ]);
+
+    const result = await tools.get("spawn_agent")!.execute("session", {
+      name: "session-reader", prompt: "inspect", cwd: root, model_slot: "read-review",
+    }, new AbortController().signal, undefined, ctx);
+
+    expect(result.details).toMatchObject({ model: "session/model", thinking: "xhigh", modelSource: "session" });
+    expect(runReadAgentInProcess.mock.calls[0][1]).toMatchObject({ model: "session/model", thinking: "xhigh" });
+  });
+
+  it("keeps the global favorite when no session policy is locked", async () => {
+    writeGlobalSettings({ favoriteModels: { "read-review": { model: "provider/model", thinking: "low" } } });
+    const { tools } = registerTools();
+
+    const result = await tools.get("spawn_agent")!.execute("favorite", {
+      name: "favorite-reader", prompt: "inspect", cwd: root, model_slot: "read-review",
+    }, new AbortController().signal, undefined, makeCtx());
+
+    expect(result.details).toMatchObject({ model: "provider/model", thinking: "low", modelSource: "favorite-slot" });
+  });
+
+  it("fails closed when a locked session pair is revoked, unavailable, or unsupported", async () => {
+    const sessionPair = { model: "session/model", thinking: "xhigh" };
+    const spawn = async (settings: any, available: any[], expected: RegExp) => {
+      writeGlobalSettings(settings);
+      const { tools, runReadAgentInProcess } = registerTools();
+      const ctx: any = makeCtx();
+      ctx.sessionManager.getEntries.mockReturnValue(lockedSessionModelPolicy(sessionPair));
+      ctx.modelRegistry.getAvailable.mockResolvedValue(available);
+      await expect(tools.get("spawn_agent")!.execute("session", {
+        name: "session-reader", prompt: "inspect", cwd: root, model_slot: "read-review",
+      }, new AbortController().signal, undefined, ctx)).rejects.toThrow(expected);
+      expect(runReadAgentInProcess).not.toHaveBeenCalled();
+    };
+
+    await spawn({ allowedModelChoices: [] }, [{ provider: "session", id: "model", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } }], /no longer approved/);
+    await spawn({ allowedModelChoices: [sessionPair] }, [], /resolved model "session\/model" is not available/);
+    await spawn({ allowedModelChoices: [sessionPair] }, [{ provider: "session", id: "model", reasoning: true }], /Thinking level "xhigh" is not available/);
+  });
+
   it("rejects direct model, thinking, or role selection", async () => {
     writeFavoriteLevels();
     const { tools } = registerTools();
@@ -1747,7 +1900,16 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
       cwd: root,
       model_slot: "reading-fast",
     }, abort, undefined, ctx)).rejects.toThrow(/must use model_slot only.*role/);
+
+    await expect(tools.get("spawn_agent")!.execute("spawn", {
+      name: "model-reader",
+      model: "provider/model",
+      prompt: "inspect quickly",
+      cwd: root,
+      model_slot: "reading-fast",
+    }, abort, undefined, ctx)).rejects.toThrow(/must use model_slot only.*model/);
   });
+
 
   it.each(["read-review", "write-feature"])("reserves concurrent admission and drains %s overflow once", async (model_slot) => {
     writeProjectSettings({ readAgents: { maxConcurrent: 1, queueOverflow: true }, writeAgents: { maxConcurrent: 1, queueOverflow: true } });
@@ -1772,6 +1934,67 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
     await vi.waitFor(() => expect(harness.runReadAgentInProcess).toHaveBeenCalledTimes(2));
     expect(harness.runReadAgentInProcess.mock.calls.map(call => call[1].name)).toEqual(["first", "second"]);
     await harness.shutdown();
+  });
+
+  it("revalidates the current locked policy before a queued agent launches", async () => {
+    const sessionPair = { model: "session/model", thinking: "xhigh" };
+    writeGlobalSettings({ allowedModelChoices: [sessionPair] });
+    writeProjectSettings({ readAgents: { maxConcurrent: 1, queueOverflow: true } });
+    const harness = registerTools();
+    const ctx: any = makeCtx();
+    ctx.sessionManager.getEntries.mockReturnValue(lockedSessionModelPolicy(sessionPair));
+    ctx.modelRegistry.getAvailable.mockResolvedValue([
+      { provider: "provider", id: "model", reasoning: true },
+      { provider: "session", id: "model", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } },
+    ]);
+    const spawn = (name: string) => harness.tools.get("spawn_agent")!.execute(name, {
+      name, prompt: name, cwd: root, model_slot: "read-review",
+    }, new AbortController().signal, undefined, ctx);
+
+    await spawn("blocker");
+    expect((await spawn("queued")).details).toMatchObject({ queued: true, model: "session/model", thinking: "xhigh", modelSource: "session" });
+    writeGlobalSettings({ allowedModelChoices: [] });
+    harness.completions.get("blocker")!();
+
+    await vi.waitFor(async () => {
+      const status = await harness.tools.get("get_agent_status")!.execute("status", { agent_name: "queued" }, new AbortController().signal, undefined, ctx);
+      expect(status.details.statuses[0]).toMatchObject({ phase: "failed", error: expect.stringContaining("no longer approved") });
+    });
+    expect(harness.runReadAgentInProcess).toHaveBeenCalledTimes(1);
+  });
+
+
+  it("launches a queued agent with the same reloaded context used to re-resolve its policy", async () => {
+    const oldPair = { model: "session/old", thinking: "xhigh" };
+    const newPair = { model: "session/new", thinking: "high" };
+    writeGlobalSettings({ allowedModelChoices: [oldPair, newPair] });
+    writeProjectSettings({ readAgents: { maxConcurrent: 1, queueOverflow: true } });
+
+    const freshCtx: any = makeCtx();
+    freshCtx.sessionManager.getEntries.mockReturnValue(lockedSessionModelPolicy(newPair));
+    freshCtx.modelRegistry.getAvailable.mockResolvedValue([
+      { provider: "provider", id: "model", reasoning: true },
+      { provider: "session", id: "new", reasoning: true },
+    ]);
+    const harness = registerTools({ isHostAttached: () => true, getSessionCtx: () => freshCtx });
+
+    const oldCtx: any = makeCtx();
+    oldCtx.sessionManager.getEntries.mockReturnValue(lockedSessionModelPolicy(oldPair));
+    oldCtx.modelRegistry.getAvailable.mockResolvedValue([
+      { provider: "provider", id: "model", reasoning: true },
+      { provider: "session", id: "old", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } },
+    ]);
+    const spawn = (name: string) => harness.tools.get("spawn_agent")!.execute(name, {
+      name, prompt: name, cwd: root, model_slot: "read-review",
+    }, new AbortController().signal, undefined, oldCtx);
+
+    await spawn("blocker");
+    expect((await spawn("queued")).details).toMatchObject({ queued: true, model: "session/old", thinking: "xhigh" });
+    harness.completions.get("blocker")!();
+
+    await vi.waitFor(() => expect(harness.runReadAgentInProcess).toHaveBeenCalledTimes(2));
+    expect(harness.runReadAgentInProcess.mock.calls[1][1]).toMatchObject({ model: "session/new", thinking: "high" });
+    expect(harness.runReadAgentInProcess.mock.calls[1][3]).toBe(freshCtx);
   });
 
   it.each([
@@ -2307,6 +2530,31 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
     expect(runReadAgentInProcess.mock.calls[1][1]).toMatchObject({ name: "b", thinking: "xhigh", modelSlot: "read-critical" });
   });
 
+  it("uses locked session pairs for swarm preflight and members", async () => {
+    const reviewPair = { model: "session/review", thinking: "high" };
+    const criticalPair = { model: "session/critical", thinking: "xhigh" };
+    writeGlobalSettings({ allowedModelChoices: [reviewPair, criticalPair] });
+    const { tools, runReadAgentInProcess } = registerTools();
+    const ctx: any = makeCtx();
+    ctx.sessionManager.getEntries.mockReturnValue(lockedSessionModelPolicy(reviewPair, { "read-critical": criticalPair }));
+    ctx.modelRegistry.getAvailable.mockResolvedValue([
+      { provider: "provider", id: "model", reasoning: true },
+      { provider: "session", id: "review", reasoning: true },
+      { provider: "session", id: "critical", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } },
+    ]);
+
+    const result = await tools.get("spawn_swarm_agents")!.execute("swarm", {
+      defaults: { cwd: root, model_slot: "read-review" },
+      agents: [{ name: "review", prompt: "review" }, { name: "critical", prompt: "critical", model_slot: "read-critical" }],
+    }, new AbortController().signal, undefined, ctx);
+
+    expect(result.details.spawned).toEqual([
+      expect.objectContaining({ name: "review", model: "session/review", thinking: "high", modelSource: "session" }),
+      expect.objectContaining({ name: "critical", model: "session/critical", thinking: "xhigh", modelSource: "session" }),
+    ]);
+    expect(runReadAgentInProcess).toHaveBeenCalledTimes(2);
+  });
+
   it("spawn_swarm_agents rejects per-agent direct model/thinking even with a default level", async () => {
     writeFavoriteLevels();
     const { tools, runReadAgentInProcess } = registerTools();
@@ -2416,6 +2664,28 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
       delegationDepth: 0,
       allowNestedReadAgents: false,
     });
+  });
+
+  it("uses the current session policy for nested read children", async () => {
+    const sessionPair = { model: "session/model", thinking: "xhigh" };
+    writeGlobalSettings({ allowedModelChoices: [sessionPair] });
+    const harness = registerTools();
+    const parent = await admitNestedReadParent(harness);
+    const outerCtx: any = makeCtx();
+    outerCtx.sessionManager.getEntries.mockReturnValue(lockedSessionModelPolicy(sessionPair));
+    outerCtx.modelRegistry.getAvailable.mockResolvedValue([
+      { provider: "provider", id: "model", reasoning: true },
+      { provider: "session", id: "model", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } },
+    ]);
+    const nestedTools = new Map(harness.teamToolsRuntime.createNestedReadAgentTools({
+      teamName: "session-test-session", parent, parentRunId: parent.lifecycleRunId!, outerCtx,
+    }).map((tool: any) => [tool.name, tool]));
+
+    const result = await nestedTools.get("spawn_agent")!.execute("nested-session", {
+      name: "nested-session", prompt: "inspect", model_slot: "read-review",
+    });
+
+    expect(result.details).toMatchObject({ model: "session/model", thinking: "xhigh", modelSource: "session" });
   });
 
   it("creates restricted child tools only for a live canonical opted-in parent and rejects non-read or extra fields", async () => {

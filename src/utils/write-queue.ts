@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
-import { Member } from "./models";
+import type { Member } from "./models";
 import { withLock } from "./lock";
 import { writeQueuePath } from "./paths";
-import { loadSettings, requireFavoriteModelLevel, type FavoriteModelSlot } from "./settings";
+import { loadSettings, requireFavoriteModelLevel, normalizeFavoriteModelSlot, roleForFavoriteModelSlot, type FavoriteModelSlot } from "./settings";
+import type { ThinkingLevelName } from "./thinking-levels";
 
 export interface QueuedWriteSpawn {
   id: string;
@@ -19,6 +20,11 @@ export interface QueuedWriteSpawn {
   workflowRunId?: string;
   metadata?: Record<string, any>;
   requestedAt: number;
+}
+
+export interface QueuedWriteSpawnEffectiveSlot {
+  model: string;
+  thinking: ThinkingLevelName;
 }
 
 function ensureQueueDir(teamName: string): string {
@@ -175,10 +181,30 @@ export async function findQueuedWriteSpawn(
   });
 }
 
-export function queuedWriteSpawnToMember(teamName: string, queued: QueuedWriteSpawn): Member {
-  const level = requireFavoriteModelLevel(loadSettings({ projectDir: queued.cwd }), queued.modelSlot);
-  if (level.role !== "write") {
-    throw new Error(`Queued writer ${queued.name} requires a write-* intent tier configured via /agents-favorite-models, got ${level.slot}.`);
+export function queuedWriteSpawnToMember(
+  teamName: string,
+  queued: QueuedWriteSpawn,
+  effectiveSlot?: QueuedWriteSpawnEffectiveSlot,
+): Member {
+  let slot: FavoriteModelSlot;
+  let model: string;
+  let thinking: ThinkingLevelName;
+  if (effectiveSlot) {
+    const normalizedSlot = normalizeFavoriteModelSlot(queued.modelSlot);
+    if (!normalizedSlot) {
+      throw new Error(`Queued writer ${queued.name} requires a write-* intent tier configured via /agents-favorite-models, got ${String(queued.modelSlot)}.`);
+    }
+    slot = normalizedSlot;
+    model = effectiveSlot.model;
+    thinking = effectiveSlot.thinking;
+  } else {
+    const configuredLevel = requireFavoriteModelLevel(loadSettings({ projectDir: queued.cwd }), queued.modelSlot);
+    slot = configuredLevel.slot;
+    model = configuredLevel.model;
+    thinking = configuredLevel.thinking;
+  }
+  if (roleForFavoriteModelSlot(slot) !== "write") {
+    throw new Error(`Queued writer ${queued.name} requires a write-* intent tier configured via /agents-favorite-models, got ${String(queued.modelSlot)}.`);
   }
   return {
     agentId: `${queued.name}@${teamName}`,
@@ -186,15 +212,15 @@ export function queuedWriteSpawnToMember(teamName: string, queued: QueuedWriteSp
     agentType: "teammate",
     role: "write",
     category: queued.category,
-    model: level.model,
+    model,
     joinedAt: Date.now(),
     tmuxPaneId: "",
     cwd: queued.cwd,
     subscriptions: [],
     prompt: queued.prompt,
     color: queued.color || "blue",
-    thinking: level.thinking,
-    modelSlot: level.slot,
+    thinking,
+    modelSlot: slot,
     planModeRequired: queued.planModeRequired,
     metadata: {
       ...(queued.metadata || {}),

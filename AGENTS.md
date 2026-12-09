@@ -25,7 +25,7 @@ A request to use agents triggers this mapping, not a fixed-size swarm or delegat
 
 ## Intent tiers
 
-Pass `model_slot`, not a raw role, model, or thinking level. Configured favorites take priority; an unconfigured tier inherits the lead-session model and thinking. Use `/agents-favorite-models` to configure tiers.
+Pass `model_slot`, not a raw role, model, or thinking level. A confirmed session mapping takes priority, followed by configured favorites and the lead-session model and thinking. Use `/agents-favorite-models` for global defaults. Session proposals may use only exact pairs that the user added through `/agents-favorite-models allowed`.
 
 | Tier | Outcome |
 | --- | --- |

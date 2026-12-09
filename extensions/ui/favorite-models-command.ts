@@ -5,9 +5,11 @@ import {
   globalSettingsPath,
   loadSettings,
   normalizeFavoriteModelSlot,
+  updateGlobalAllowedModelChoices,
   replaceGlobalFavoriteModels,
   setGlobalFavoriteModel,
   THINKING_LEVEL_NAMES,
+  type AllowedModelChoice,
   type CanonicalFavoriteModelSlot,
   type FavoriteModelConfig,
   type ThinkingLevelName,
@@ -59,6 +61,10 @@ function usage(): string {
     "  /agents-favorite-models set <slot> <provider/model> <thinking>",
     "  /agents-favorite-models clear <slot>",
     "  /agents-favorite-models clear",
+    "  /agents-favorite-models allowed",
+    "  /agents-favorite-models allowed add <provider/model> <thinking>",
+    "  /agents-favorite-models allowed remove <provider/model> <thinking>",
+    "  /agents-favorite-models allowed clear",
     "",
     `Slots: ${FAVORITE_MODEL_SLOTS.join(", ")}`,
     `Thinking: ${THINKING_LEVEL_NAMES.join(", ")}`,
@@ -142,6 +148,136 @@ function defaultTheme(theme: any) {
 
 async function loadScopedModels(ctx: any): Promise<AvailableModelOption[]> {
   return sortAvailableModels(await getAvailableModels(ctx));
+}
+
+function allowedChoiceKey(choice: AllowedModelChoice): string {
+  return `${choice.model}\u0000${choice.thinking}`;
+}
+
+function formatAllowedChoices(choices: AllowedModelChoice[]): string {
+  return choices.length === 0 ? "(none)" : choices.map((choice) => `${choice.model} · ${choice.thinking}`).join("\n");
+}
+
+async function requireAvailableAllowedChoice(ctx: any, rawModel: string | undefined, rawThinking: string | undefined): Promise<AllowedModelChoice> {
+  const model = normalizeModel(rawModel);
+  const thinking = normalizeThinking(rawThinking);
+  const registeredModel = (await loadScopedModels(ctx)).find((candidate) => candidate.qualified === model);
+  if (!registeredModel) throw new Error(`Model "${model}" is not available in this Pi session.`);
+
+  const supportedThinking = getSupportedThinkingLevels(registeredModel);
+  if (!supportedThinking.includes(thinking)) {
+    throw new Error(`Thinking level "${thinking}" is not available for ${model}. Use one of: ${supportedThinking.join(", ")}.`);
+  }
+  return { model, thinking };
+}
+
+async function saveAllowedChoice(choice: AllowedModelChoice, add: boolean): Promise<boolean> {
+  const key = allowedChoiceKey(choice);
+  let changed = false;
+  await updateGlobalAllowedModelChoices((current) => {
+    const exists = current.some((currentChoice) => allowedChoiceKey(currentChoice) === key);
+    if (exists === add) return [...current];
+    changed = true;
+    return add
+      ? [...current, choice]
+      : current.filter((currentChoice) => allowedChoiceKey(currentChoice) !== key);
+  });
+  return changed;
+}
+
+const ALLOWED_PICKER_VISIBLE_MODELS = 10;
+
+function selectAllowedModel(ctx: any, current: AllowedModelChoice[], models: AvailableModelOption[]): Promise<string | undefined> {
+  return ctx.ui.custom((tui: any, theme: any, _keybindings: any, done: (model: string | undefined) => void) => {
+    const colors = defaultTheme(theme);
+    let filter = "";
+    let selectedIndex = 0;
+    let scroll = 0;
+
+    const filteredModels = () => {
+      const query = filter.trim().toLowerCase();
+      return query ? models.filter((model) => model.qualified.toLowerCase().includes(query)) : models;
+    };
+
+    const render = (width: number): string[] => {
+      const matches = filteredModels();
+      selectedIndex = Math.max(0, Math.min(selectedIndex, matches.length - 1));
+      if (selectedIndex < scroll) scroll = selectedIndex;
+      if (selectedIndex >= scroll + ALLOWED_PICKER_VISIBLE_MODELS) scroll = selectedIndex - ALLOWED_PICKER_VISIBLE_MODELS + 1;
+      const rows = matches.length === 0
+        ? [colors.warning("  No scoped models match the filter.")]
+        : matches.slice(scroll, scroll + ALLOWED_PICKER_VISIBLE_MODELS).map((model, offset) => scroll + offset === selectedIndex
+          ? colors.accent(`→ ${model.qualified}`)
+          : `  ${model.qualified}`);
+      const lines = [
+        colors.accent("Approved model/effort pairs:"),
+        formatAllowedChoices(current),
+        "",
+        colors.accent("Choose a model to toggle an effort:"),
+        `Filter: ${filter}`,
+        "",
+        ...rows,
+        colors.dim(` (${matches.length === 0 ? 0 : selectedIndex + 1}/${matches.length})`),
+        "",
+        colors.dim("type to filter · backspace: delete · ↑↓ navigate · enter select · escape/ctrl+c cancel"),
+      ];
+      return lines.flatMap((line) => wrapTextWithAnsi(line, Math.max(1, width))).map((line) => truncateToWidth(line, width));
+    };
+
+    const handleInput = (data: string) => {
+      if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
+        done(undefined);
+        return;
+      }
+      if (matchesKey(data, Key.enter) || data === "\r" || data === "\n") {
+        const model = filteredModels()[selectedIndex];
+        if (model) done(model.qualified);
+        return;
+      }
+      if (matchesKey(data, Key.down)) {
+        selectedIndex = Math.min(filteredModels().length - 1, selectedIndex + 1);
+      } else if (matchesKey(data, Key.up)) {
+        selectedIndex = Math.max(0, selectedIndex - 1);
+      } else if (matchesKey(data, Key.backspace)) {
+        filter = filter.slice(0, -1);
+        selectedIndex = 0;
+        scroll = 0;
+      } else if (data.length === 1 && data.charCodeAt(0) >= 32) {
+        filter += data;
+        selectedIndex = 0;
+        scroll = 0;
+      }
+      tui.requestRender();
+    };
+
+    return { render, invalidate() {}, handleInput };
+  }, { blocked: { kind: "question", message: "Choose a model to toggle an effort" } });
+}
+
+async function showAllowedModelChoicesPicker(ctx: any): Promise<void> {
+  const models = await loadScopedModels(ctx);
+  if (models.length === 0) {
+    ctx.ui.notify("No scoped models available in this Pi session.", "warning");
+    return;
+  }
+
+  while (true) {
+    const current = loadSettings().allowedModelChoices ?? [];
+    const model = await selectAllowedModel(ctx, current, models);
+    if (!model) return;
+
+    const registeredModel = models.find((candidate) => candidate.qualified === model);
+    if (!registeredModel) return;
+    const thinking = await ctx.ui.select(`Choose an effort for ${model}:`, getSupportedThinkingLevels(registeredModel));
+    if (!thinking) return;
+
+    const choice = { model, thinking } as AllowedModelChoice;
+    const wasApproved = current.some((currentChoice) => allowedChoiceKey(currentChoice) === allowedChoiceKey(choice));
+    await saveAllowedChoice(choice, !wasApproved);
+    ctx.ui.notify(`${wasApproved ? "Removed" : "Approved"} ${model} · ${thinking}.`, "info");
+
+    if (!await ctx.ui.confirm("Manage approved pairs?", "Toggle another model/effort pair?")) return;
+  }
 }
 
 async function showFavoriteModelsPicker(ctx: any): Promise<void> {
@@ -413,21 +549,54 @@ export function registerFavoriteModelsCommand(pi: any): void {
           return;
         }
 
+        if (action === "allowed") {
+          const allowedAction = parts[1];
+          if (!allowedAction) {
+            if (ctx.mode !== "tui" || typeof ctx.ui.custom !== "function" || typeof ctx.ui.select !== "function") {
+              ctx.ui.notify(`Approved model/effort pairs:\n${formatAllowedChoices(loadSettings().allowedModelChoices ?? [])}`, "info");
+              return;
+            }
+            await showAllowedModelChoicesPicker(ctx);
+            return;
+          }
+
+          if (allowedAction === "add" || allowedAction === "remove") {
+            if (parts.length !== 4) throw new Error(`Expected: allowed ${allowedAction} <provider/model> <thinking>.\n${usage()}`);
+            const choice = allowedAction === "add"
+              ? await requireAvailableAllowedChoice(ctx, parts[2], parts[3])
+              : { model: normalizeModel(parts[2]), thinking: normalizeThinking(parts[3]) };
+            const changed = await saveAllowedChoice(choice, allowedAction === "add");
+            ctx.ui.notify(changed
+              ? `${allowedAction === "add" ? "Approved" : "Removed"} ${choice.model} · ${choice.thinking}.`
+              : `${choice.model} · ${choice.thinking} is already ${allowedAction === "add" ? "approved" : "absent"}.`, "info");
+            return;
+          }
+
+          if (allowedAction === "clear") {
+            if (parts.length !== 2) throw new Error(`Expected: allowed clear.\n${usage()}`);
+            const current = loadSettings().allowedModelChoices ?? [];
+            if (current.length === 0) {
+              ctx.ui.notify("No approved model/effort pairs to clear.", "info");
+              return;
+            }
+            if (typeof ctx.ui.confirm !== "function" || !await ctx.ui.confirm("Clear approved pairs?", `Remove all ${current.length} approved model/effort pair(s)?`)) {
+              ctx.ui.notify("Kept approved model/effort pairs.", "info");
+              return;
+            }
+            await updateGlobalAllowedModelChoices(() => []);
+            ctx.ui.notify("Cleared all approved model/effort pairs.", "info");
+            return;
+          }
+
+          throw new Error(`Unknown allowed action "${allowedAction}".\n${usage()}`);
+        }
+
         if (action === "set") {
           if (parts.length !== 4) throw new Error(`Expected: set <slot> <provider/model> <thinking>.\n${usage()}`);
           const slot = normalizeSlot(parts[1]);
-          const model = normalizeModel(parts[2]);
-          const thinking = normalizeThinking(parts[3]);
-          const registeredModel = (await loadScopedModels(ctx)).find((candidate) => candidate.qualified === model);
-          if (!registeredModel) throw new Error(`Model "${model}" is not available in this Pi session.`);
-          const supportedThinking = getSupportedThinkingLevels(registeredModel);
-          if (!supportedThinking.includes(thinking)) {
-            throw new Error(
-              `Thinking level "${thinking}" is not available for ${model}. Use one of: ${supportedThinking.join(", ")}.`,
-            );
-          }
-          setGlobalFavoriteModel(slot, { model, thinking });
-          ctx.ui.notify(`Set ${slot} to ${model} · ${thinking}.`, "info");
+          const choice = await requireAvailableAllowedChoice(ctx, parts[2], parts[3]);
+          setGlobalFavoriteModel(slot, choice);
+          ctx.ui.notify(`Set ${slot} to ${choice.model} · ${choice.thinking}.`, "info");
           return;
         }
 

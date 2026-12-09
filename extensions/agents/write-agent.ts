@@ -4,6 +4,8 @@ import * as messaging from "../../src/utils/messaging";
 import * as runtime from "../../src/utils/runtime";
 import * as writeQueue from "../../src/utils/write-queue";
 import { loadSettings, normalizeFavoriteModelSlot, requireConfiguredFavoriteModel, roleForFavoriteModelSlot } from "../../src/utils/settings";
+import { getSupportedThinkingLevels, type ThinkingLevelName } from "../../src/utils/thinking-levels";
+import { reduceSessionModelPolicy, resolveSessionModelSlot } from "../team/session-model-policy";
 import type { Member } from "../../src/utils/models";
 import { isTeamsDebugEnabled, teamDebugLogPath, writeTeamsDebugEvent } from "../internal/debug";
 import { buildPiCommand, checkChildPiModelAvailability, getPiExtendedTeamsExtensionSource, getPiLaunchCommand } from "../internal/pi-command";
@@ -28,6 +30,14 @@ export interface WriteAgentRuntimeOptions {
   getProjectTrusted?(cwd: string): boolean;
   createResourcePlan?(input: { cwd: string; projectTrusted: boolean }): SpawnResourcePlan | Promise<SpawnResourcePlan>;
   sleepController?: ActiveAgentSleepController;
+  getSessionContext?(): WriteAgentSessionContext | undefined;
+}
+
+export interface WriteAgentSessionContext {
+  sessionManager?: { getEntries?(): readonly unknown[] };
+  modelRegistry?: { getAvailable?(): any[] | Promise<any[]> };
+  model?: { provider?: string; id?: string };
+  thinkingLevel?: ThinkingLevelName;
 }
 
 function errorText(error: unknown): string {
@@ -58,17 +68,69 @@ function stopAndVerifySpawnedPane(terminal: any, paneId: string): string | null 
   }
 }
 
-function assertWriterUsesConfiguredLevel(member: Member): void {
+async function effectiveWriterLevel(
+  member: Pick<Member, "name" | "role" | "model" | "thinking" | "modelSlot" | "cwd">,
+  sessionContext: WriteAgentSessionContext | undefined,
+  allowLegacyMemberPair: boolean,
+  validateMemberPair = true,
+): Promise<{ model: string; thinking: ThinkingLevelName; sessionLocked: boolean }> {
   const settings = loadSettings({ projectDir: member.cwd });
-  const configured = requireConfiguredFavoriteModel(settings, member.modelSlot);
-  const slot = configured?.slot ?? normalizeFavoriteModelSlot(member.modelSlot);
-  if (!slot) throw new Error(`Unknown favorite model slot "${String(member.modelSlot)}".`);
+  const policy = reduceSessionModelPolicy(sessionContext?.sessionManager?.getEntries?.() ?? [], settings.allowedModelChoices ?? []);
+  const sessionPair = resolveSessionModelSlot(policy, member.modelSlot, settings.allowedModelChoices ?? []);
+  const slot = normalizeFavoriteModelSlot(member.modelSlot);
+  if (!slot) throw new Error(`Unknown intent tier "${String(member.modelSlot)}".`);
+
   const role = roleForFavoriteModelSlot(slot);
   if (role !== "write" || member.role !== "write") {
-    throw new Error(`Write agent ${member.name} must use a write-* intent tier configured via /agents-favorite-models. Spawn agents by intent tier only.`);
+    throw new Error(`Write agent ${member.name} must use a write-* intent tier. Spawn agents by intent tier only.`);
   }
-  if (configured && (member.model !== configured.config.model || member.thinking !== configured.config.thinking)) {
-    throw new Error(`Write agent ${member.name} must use configured intent tier ${configured.slot}; direct model/thinking overrides are not allowed.`);
+
+  if (!sessionContext) {
+    const configured = requireConfiguredFavoriteModel(settings, member.modelSlot);
+    if (!configured?.config.model || !configured.config.thinking) {
+      if (allowLegacyMemberPair && member.model && member.thinking) {
+        return { model: member.model, thinking: member.thinking as ThinkingLevelName, sessionLocked: false };
+      }
+      throw new Error(`Intent tier ${slot} is not configured and the current lead session context is unavailable.`);
+    }
+    if (validateMemberPair && (member.model !== configured.config.model || member.thinking !== configured.config.thinking)) {
+      throw new Error(`Write agent ${member.name} must use resolved intent tier ${configured.slot}; direct model/thinking overrides are not allowed.`);
+    }
+    return { model: configured.config.model, thinking: configured.config.thinking as ThinkingLevelName, sessionLocked: false };
+  }
+
+  const favorite = settings.favoriteModels?.[slot];
+  const expected = sessionPair
+    ? { model: sessionPair.model, thinking: sessionPair.thinking, sessionLocked: true }
+    : favorite?.model && favorite.thinking
+      ? { model: favorite.model, thinking: favorite.thinking as ThinkingLevelName, sessionLocked: false }
+      : currentLeadWriterLevel(sessionContext, slot);
+  if (validateMemberPair && (member.model !== expected.model || member.thinking !== expected.thinking)) {
+    throw new Error(`Write agent ${member.name} must use resolved intent tier ${slot}; direct model/thinking overrides are not allowed.`);
+  }
+  return expected;
+}
+
+function currentLeadWriterLevel(sessionContext: WriteAgentSessionContext, slot: string): { model: string; thinking: ThinkingLevelName; sessionLocked: false } {
+  const provider = sessionContext.model?.provider;
+  const modelId = sessionContext.model?.id;
+  if (typeof provider !== "string" || !provider || typeof modelId !== "string" || !modelId) {
+    throw new Error(`Intent tier ${slot} is not configured and the current lead model is unavailable.`);
+  }
+  if (!sessionContext.thinkingLevel) {
+    throw new Error(`Intent tier ${slot} is not configured and the current lead thinking level is unavailable.`);
+  }
+  return { model: `${provider}/${modelId}`, thinking: sessionContext.thinkingLevel, sessionLocked: false };
+}
+
+async function requireLockedWriterPairAvailable(sessionContext: WriteAgentSessionContext | undefined, model: string, thinking: ThinkingLevelName): Promise<void> {
+  let available: any[] | undefined;
+  // Pi's registry returns a plain array; older hosts and tests return a promise.
+  try { available = await sessionContext?.modelRegistry?.getAvailable?.(); } catch { available = []; }
+  const registered = available?.find(candidate => `${candidate.provider}/${candidate.id}` === model);
+  if (!registered) throw new Error(`Model "${model}" is not available in this Pi session.`);
+  if (!getSupportedThinkingLevels(registered).includes(thinking)) {
+    throw new Error(`Thinking level "${thinking}" is not available for ${model}.`);
   }
 }
 
@@ -100,7 +162,10 @@ export function createWriteAgentRuntime(options: WriteAgentRuntimeOptions) {
     if (["checkpoint", "checkpointAssignment", "continueFrom", "continue_from"].some(field => Reflect.get(member, field) !== undefined)) {
       throw new Error("Checkpoint-enabled agents require in-process lead admission; legacy terminal startup is unsupported.");
     }
-    assertWriterUsesConfiguredLevel(member);
+    const hasSessionContextProvider = options.getSessionContext !== undefined;
+    const sessionContext = options.getSessionContext?.();
+    const effectiveLevel = await effectiveWriterLevel(member, sessionContext, !hasSessionContextProvider);
+    if (effectiveLevel.sessionLocked) await requireLockedWriterPairAvailable(sessionContext, effectiveLevel.model, effectiveLevel.thinking);
     if (!options.terminal) {
       throw new Error("pi-extended-teams requires running inside tmux for write agents.");
     }
@@ -123,6 +188,7 @@ export function createWriteAgentRuntime(options: WriteAgentRuntimeOptions) {
     let modelFallback: string | null = null;
 
     if (modelPreflight.status === "missing") {
+      if (hasSessionContextProvider) throw new Error(`Model "${requestedModel}" is not available in the child Pi process.`);
       modelFallback = requestedModel ?? null;
       launchModel = undefined;
       member = { ...member, model: undefined };
@@ -346,8 +412,14 @@ export function createWriteAgentRuntime(options: WriteAgentRuntimeOptions) {
               continue;
             }
 
-            const member = writeQueue.queuedWriteSpawnToMember(teamName, queued);
             try {
+              const effectiveLevel = await effectiveWriterLevel(
+                { ...queued, role: "write", model: undefined, thinking: undefined },
+                options.getSessionContext?.(),
+                options.getSessionContext === undefined,
+                false,
+              );
+              const member = writeQueue.queuedWriteSpawnToMember(teamName, queued, effectiveLevel);
               const terminalId = await startWriteAgent(teamName, member, queued.prompt);
               await writeQueue.cancelQueuedWriteSpawn(teamName, queued.id);
               await messaging.sendPlainMessage(

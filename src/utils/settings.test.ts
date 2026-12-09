@@ -19,6 +19,8 @@ import {
   readProjectExtensionAllowOverride,
   replaceGlobalExtensionAllow,
   replaceGlobalFavoriteModels,
+  replaceGlobalAllowedModelChoices,
+  updateGlobalAllowedModelChoices,
   resolveModel,
   resolveRole,
   roleForFavoriteModelSlot,
@@ -112,6 +114,7 @@ describe("loadSettings", () => {
     expect(s.readHelpers.queueOverflow).toBe(true);
     expect(s.roles.read.model).toBeNull();
     expect(s.favoriteModels).toEqual({});
+    expect(s.allowedModelChoices).toEqual([]);
     expect(s.extensions.allow).toBeNull();
     expect(s.agentSessions.showInResume).toBe(false);
     expect(s.debug.enabled).toBe(false);
@@ -285,6 +288,25 @@ describe("loadSettings", () => {
     const s = loadSettings({ homeDir, projectDir });
     expect(s.favoriteModels["read-review"]).toEqual({ model: "global/model", thinking: "xhigh" });
   });
+
+  it("normalizes, deduplicates, and keeps allowed model choices global-only", () => {
+    writeGlobal({
+      allowedModelChoices: [
+        { model: " provider / model ", thinking: "high" },
+        { model: "provider/model", thinking: "high" },
+        { model: "provider/model", thinking: "max" },
+        { model: "unqualified", thinking: "high" },
+        { model: "provider/invalid-thinking", thinking: "ultra" },
+        { model: 42, thinking: "high" },
+      ],
+    });
+    writeProject({ allowedModelChoices: [{ model: "project/model", thinking: "low" }] });
+
+    expect(loadSettings({ homeDir, projectDir }).allowedModelChoices).toEqual([
+      { model: "provider/model", thinking: "high" },
+      { model: "provider/model", thinking: "max" },
+    ]);
+  });
 });
 
 describe("favorite model persistence", () => {
@@ -342,6 +364,43 @@ describe("favorite model persistence", () => {
       "read-review": { model: "provider/review", thinking: "xhigh" },
       "write-patch": { model: "provider/patch", thinking: "max" },
     });
+  });
+});
+
+describe("allowed model choice persistence", () => {
+  it("replaces allowed choices while preserving unrelated settings", () => {
+    writeGlobal({
+      unknownKey: true,
+      favoriteModels: { "read-review": { model: "provider/reviewer", thinking: "high" } },
+      allowedModelChoices: [{ model: "provider/old", thinking: "low" }],
+    });
+
+    replaceGlobalAllowedModelChoices([
+      { model: " provider / approved ", thinking: "high" },
+      { model: "provider/approved", thinking: "high" },
+    ], { homeDir });
+
+    const raw = JSON.parse(fs.readFileSync(globalSettingsPath(homeDir), "utf-8"));
+    expect(raw).toMatchObject({
+      unknownKey: true,
+      favoriteModels: { "read-review": { model: "provider/reviewer", thinking: "high" } },
+      allowedModelChoices: [{ model: "provider/approved", thinking: "high" }],
+    });
+  });
+
+
+  it("serializes overlapping allowed-choice updates", async () => {
+    writeGlobal({ allowedModelChoices: [] });
+
+    await Promise.all([
+      updateGlobalAllowedModelChoices((current) => [...current, { model: "provider/one", thinking: "high" }], { homeDir }),
+      updateGlobalAllowedModelChoices((current) => [...current, { model: "provider/two", thinking: "xhigh" }], { homeDir }),
+    ]);
+
+    expect(loadSettings({ homeDir }).allowedModelChoices).toEqual([
+      { model: "provider/one", thinking: "high" },
+      { model: "provider/two", thinking: "xhigh" },
+    ]);
   });
 });
 

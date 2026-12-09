@@ -20,8 +20,11 @@ import { buildReadHelperPrompt, registerCoordinationTools } from "./tools/coordi
 import { createReportProgressTool } from "./tools/agent-communication-tools.js";
 import { registerTaskRuntimeTools } from "./tools/task-runtime-tools.js";
 import { registerTeamTools, type TeamToolsRuntime } from "./tools/team-tools.js";
-import { canonicalPersistedModelSlot, loadSettings, requireFavoriteModelLevel } from "../src/utils/settings";
+import { canonicalPersistedModelSlot, loadSettings, normalizeFavoriteModelSlot, roleForFavoriteModelSlot } from "../src/utils/settings";
+import { getAvailableModels } from "./internal/model-selection";
 import { parseQualifiedModel } from "../src/utils/model-resolution";
+import { getSupportedThinkingLevels } from "../src/utils/thinking-levels";
+import { reduceSessionModelPolicy, resolveSessionModelSlot } from "./team/session-model-policy";
 import { formatAnimatedProgress, formatContextUsage, formatElapsed, formatInboxMessagesForModel, formatModelLabel } from "./ui/renderers.js";
 import type { CompletedAgentReport, RunningReadAgent } from "./runtime/types.js";
 import { createPendingChildController } from "./runtime/pending-child-controller.js";
@@ -83,6 +86,40 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
   let extensionShuttingDown = false;
   let executionClosing = false;
   const pendingRootAdmissions = new Set<Promise<void>>();
+  function resolveLeadReadModelLevel(launchContext: any, cwd: string, requestedSlot: unknown) {
+    const settings = loadSettings({ projectDir: cwd });
+    const policy = reduceSessionModelPolicy(launchContext.sessionManager.getEntries(), settings.allowedModelChoices ?? []);
+    const sessionPair = resolveSessionModelSlot(policy, requestedSlot, settings.allowedModelChoices ?? []);
+    const slot = normalizeFavoriteModelSlot(requestedSlot);
+    if (!slot) throw new Error(`Unknown intent tier "${String(requestedSlot)}". Spawn agents by intent tier only.`);
+
+    const favorite = settings.favoriteModels[slot];
+    if (sessionPair) return { slot, role: roleForFavoriteModelSlot(slot), model: sessionPair.model, thinking: sessionPair.thinking };
+    if (favorite?.model && favorite.thinking) return { slot, role: roleForFavoriteModelSlot(slot), model: favorite.model, thinking: favorite.thinking };
+
+    const provider = launchContext?.model?.provider;
+    const modelId = launchContext?.model?.id;
+    if (typeof provider !== "string" || !provider || typeof modelId !== "string" || !modelId) {
+      throw new Error(`Intent tier ${slot} is not configured and the current lead model is unavailable.`);
+    }
+    if (typeof launchContext?.thinkingLevel !== "string" || !launchContext.thinkingLevel) {
+      throw new Error(`Intent tier ${slot} is not configured and the current lead thinking level is unavailable.`);
+    }
+    return { slot, role: roleForFavoriteModelSlot(slot), model: `${provider}/${modelId}`, thinking: launchContext.thinkingLevel };
+  }
+
+  async function requireLeadReadModelAvailability(launchContext: any, level: ReturnType<typeof resolveLeadReadModelLevel>, source: string): Promise<void> {
+    const parsedModel = parseQualifiedModel(level.model);
+    const provider = parsedModel?.provider;
+    const modelId = parsedModel?.model;
+    const model = provider && modelId
+      ? (await getAvailableModels(launchContext)).find(candidate => candidate.provider === provider && candidate.model === modelId)
+      : undefined;
+    if (!model) throw new Error(`${source} model \"${level.model}\" from intent tier ${level.slot} is not available in the lead session.`);
+    if (!getSupportedThinkingLevels(model).includes(level.thinking)) {
+      throw new Error(`${source} thinking level \"${level.thinking}\" is not available for ${level.model}.`);
+    }
+  }
   function trackRootAdmission(): () => void {
     let settle!: () => void;
     const pending = new Promise<void>(resolve => { settle = resolve; });
@@ -128,6 +165,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
     terminal,
     getProjectTrusted: (cwd) => parentProjectTrustForSpawn(sessionCtx, cwd),
     createResourcePlan: createCurrentSpawnResourcePlan,
+    getSessionContext: () => sessionCtx,
     sleepController: activeAgentSleepController,
     onWriterActive: (tab) => { upsertWriterScreenTab(writerScreenState, tab); markTeamActivityStatusDirty(0); },
     onWriterInactive: (targetTeamName, member) => { removeWriterScreenTab(writerScreenState, { teamName: targetTeamName, name: member.name, paneId: member.tmuxPaneId }); markTeamActivityStatusDirty(0); },
@@ -951,13 +989,9 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
           if (config.members.some(member => member.name === queued.name)) {
             throw new Error(`Teammate ${queued.name} already exists in team ${queued.teamName}.`);
           }
-          const level = requireFavoriteModelLevel(loadSettings({ projectDir: queued.cwd }), queued.modelSlot);
+          const level = resolveLeadReadModelLevel(launchContext, queued.cwd, queued.modelSlot);
           if (level.role !== "read") throw new Error(`Read helper ${queued.name} requires a read-* intent tier configured via /agents-favorite-models, got ${level.slot}.`);
-          const parsedModel = parseQualifiedModel(level.model);
-          const provider = parsedModel?.provider;
-          const modelId = parsedModel?.model;
-          const model = provider && modelId ? launchContext.modelRegistry?.find?.(provider, modelId) : undefined;
-          if (!model) throw new Error(`Read helper model \"${level.model}\" from intent tier ${level.slot} is not available in the lead session.`);
+          await requireLeadReadModelAvailability(launchContext, level, "Read helper");
 
           const helperPrompt = buildReadHelperPrompt(queued.teamName, queued.requester, queued.prompt);
           const member: Member = {
@@ -1156,15 +1190,16 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
       activePromptBuildTeamName = requestedTeamName;
       const cwd = payload?.cwd || launchContext.cwd;
       const agentNamePrefix = teamPaths.sanitizeName(payload?.agentNamePrefix || "prompt-branch");
-      if (payload?.model || payload?.thinking || payload?.role) {
+      if (["model", "thinking", "role"].some(field => payload && Object.prototype.hasOwnProperty.call(payload, field))) {
         throw new Error("Prompt-build agents must use model_slot only; direct model, thinking, or role is not allowed.");
       }
       const slot = payload?.model_slot || "read-review";
-      const level = requireFavoriteModelLevel(loadSettings({ projectDir: cwd }), slot);
-      if (level.role !== "read") throw new Error(`Prompt-build requires a read-* intent tier configured via /agents-favorite-models, got ${level.slot}.`);
+      const initialLevel = resolveLeadReadModelLevel(launchContext, cwd, slot);
+      if (initialLevel.role !== "read") throw new Error(`Prompt-build requires a read-* intent tier configured via /agents-favorite-models, got ${initialLevel.slot}.`);
+      await requireLeadReadModelAvailability(launchContext, initialLevel, "Prompt-build");
 
       if (!teams.teamExists(requestedTeamName)) {
-        teams.createTeam(requestedTeamName, getPiSessionId(launchContext) || "local-session", "lead-agent", payload?.description || "pi-prompt prompt-build", level.model);
+        teams.createTeam(requestedTeamName, getPiSessionId(launchContext) || "local-session", "lead-agent", payload?.description || "pi-prompt prompt-build", initialLevel.model);
       }
       // Prompt-build teams are private fanout jobs owned by pi-prompt. Do not
       // adopt them as the lead's current team, or normal session context and
@@ -1174,6 +1209,9 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
       for (let i = 0; i < prompts.length; i += 1) {
         const name = teamPaths.sanitizeName(`${agentNamePrefix}-${i + 1}`);
         const prompt = String(prompts[i] ?? "");
+        const level = resolveLeadReadModelLevel(launchContext, cwd, slot);
+        if (level.role !== "read") throw new Error(`Prompt-build requires a read-* intent tier configured via /agents-favorite-models, got ${level.slot}.`);
+        await requireLeadReadModelAvailability(launchContext, level, "Prompt-build");
         const member: Member = {
           agentId: `${name}@${requestedTeamName}`,
           name,

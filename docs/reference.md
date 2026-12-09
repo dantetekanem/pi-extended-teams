@@ -4,7 +4,7 @@ Setup, controls, and orchestration contracts for [pi-extended-teams](../README.m
 
 ## Intent tiers
 
-Every public spawn requires `model_slot`. Configured favorites take priority; unset tiers inherit the current lead model and thinking level. Direct `role`, `model`, and `thinking` spawn fields are not supported.
+Every public spawn requires `model_slot`. A confirmed session mapping takes priority, followed by global favorites and the current lead model and effort. Direct `role`, `model`, and `thinking` spawn fields are not supported.
 
 | Tier | Use it for |
 | --- | --- |
@@ -18,6 +18,49 @@ Every public spawn requires `model_slot`. Configured favorites take priority; un
 | `write-critical` | Rare high-risk security, concurrency, recovery, migration, or data-integrity work. |
 
 `read-review` is the normal read default. Legacy tier names remain accepted for this minor release, but use canonical names in new prompts. Tiers identify the work; they do not guarantee a correct answer.
+
+## Model selection policy
+
+### Defaults and precedence
+
+Every spawn supplies a `model_slot`, never a raw model, effort/thinking setting, or role. Resolution uses the first available source in this order:
+
+1. A confirmed session mapping for that tier.
+2. The global favorite for that tier, including its external harness binding.
+3. The current lead-session model and effort.
+
+Global favorites remain the normal persistent default and do not need allowlist entries. The allowlist constrains session mapping proposals to exact `provider/model` and effort pairs. It is not limited to any category; Astra and Fable are premium-model examples, not the only models that may be allowed.
+
+A confirmed session pair runs natively. It replaces a favorite's `harness` binding for that tier until the mapping is cleared. An agent queued for a harness before a mapping was confirmed fails admission instead of switching runners; spawn it again to use the session pair.
+
+### User setup
+
+Use these commands to inspect or change the global allowlist:
+
+```text
+/agents-favorite-models allowed
+/agents-favorite-models allowed add <provider/model> <effort>
+/agents-favorite-models allowed remove <provider/model> <effort>
+/agents-favorite-models allowed clear
+```
+
+The interactive allowlist picker lists only models authenticated and scoped to the current Pi session, and only efforts supported by the selected model. Type to filter the model list by any part of `provider/model`. Existing `/agents-favorite-models` commands continue to set global tier favorites; selecting a favorite does not add an unapproved pair to the allowlist.
+
+### Session mappings
+
+A lead can propose one complete, session-only mapping for all eight tiers through `set_session_agent_models`. It may contain only globally allowed pairs. Pi shows the full tier-by-tier difference from the mapping that would otherwise apply, and changes nothing until the user confirms it. After confirmation, the complete mapping is stored durably for the session and is locked: it applies to new and queued launches even after reload.
+
+Only the user can unlock it with:
+
+```text
+/agents-session-models clear
+```
+
+Clearing restores normal precedence for future launches. `set_session_agent_models` cannot clear, replace, or unlock a confirmed mapping. Starting a different Pi session also uses normal precedence until a new mapping is confirmed.
+
+### Availability failures
+
+Pi revalidates a locked session pair when a future or queued launch starts. If its model becomes unavailable or revoked, or its effort is unsupported, that launch stops with an actionable error. Pi does not fall back to a favorite, the lead model, another model, or another effort. Agents already running retain their launch model and effort.
 
 ## Spawning and coordination
 
@@ -108,10 +151,11 @@ These are Pi-recorded costs, not verified provider invoices. Missing usage, mode
 
 ## Configuration
 
-Global settings live at `~/.pi/agent/pi-extended-teams/settings.json`. Project overrides live at `.pi/pi-extended-teams.json`. Favorite tiers are global so the picker and spawning use the same choices.
+Global settings live at `~/.pi/agent/pi-extended-teams/settings.json`. Project overrides live at `.pi/pi-extended-teams.json`. The global persistent allowlist constrains session override proposals only; global favorites remain independent defaults. See [Model selection policy](#model-selection-policy) for the confirmed, locked session override.
 
 - `/pi-extended-teams-onboard` gives the current agent a read-only inventory of available models, favorite tiers, shared extensions, and package source. It recommends a setup, shows exact proposed changes, and explains updates. Nothing changes until approved. New installations show a startup notice; rerun onboarding when models or extensions change.
-- `/agents-favorite-models` configures tier models and thinking levels. Type to filter full provider/model names from any picker column. Changes save immediately; thinking choices follow the model's capabilities.
+- `/agents-favorite-models allowed` manages exact persistent allowed pairs. Its picker uses authenticated scoped models and model-supported efforts only. `/agents-favorite-models` continues to configure global tier favorites and thinking levels; type to filter full provider/model names from any picker column.
+- `/agents-session-models clear` is the only way to unlock a confirmed session mapping; `set_session_agent_models` may only propose a complete mapping for user confirmation.
 - `/agents-extensions` chooses which observable loaded extensions spawned agents receive.
 
 Public spawns respect each role's concurrency limit. Enabled overflow queues accepted work; disabled overflow returns a capacity error. Quarantined requests stay fenced without blocking unrelated eligible work. Failed admissions attempt recipient notification and remain visible in status, up to 20 recent failures. The public queue and failure index are session-local, not restart-durable.

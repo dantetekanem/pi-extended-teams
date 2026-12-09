@@ -5,7 +5,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { awaitWithContext, BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type AssistantMessage, type Message, Type } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
+import { Type } from "@sinclair/typebox";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
   fauxAssistantMessage,
@@ -83,7 +84,7 @@ function gate(name = "wait_for_gate") {
       runs += 1;
       markStarted();
       await awaitWithContext(opened, context);
-      return { content: [{ type: "text", text: "The gate opened." }] };
+      return { output: [{ type: "text", text: "The gate opened." }] };
     },
   });
   return { extension: defineExtension({ name: `${name}-tools`, tools: [tool] }), release: () => release(), started, runs: () => runs };
@@ -150,6 +151,7 @@ async function storeNewerTeamDocument(file: string): Promise<void> {
     scope: "session",
     initial: () => ({ seq: 0 }),
     migrate: (value) => value as { seq: number },
+    checkpointWhen: () => true,
   });
   const harness = await Harness.open(await openNodeSqliteStorage(file), { models: createModels(), registry: createRegistry() }, BACKGROUND_CONTEXT);
   await harness.commit(async (tx) => {

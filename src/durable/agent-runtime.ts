@@ -141,6 +141,7 @@ const TeamDoc = defineDoc<TeamState>({
   version: 1,
   scope: "session",
   initial: () => ({ seq: 0, agents: {}, spawns: {}, messages: {}, reports: {} }),
+  checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= 64,
 });
 
 const readTool = createReadTool();
@@ -413,7 +414,7 @@ export class DurableAgentRuntime {
       const first = (await this.#harness.snapshot(InboxDoc, id, context))?.items[0];
       if (live?.run !== undefined || first === undefined) return;
       const conversation = await this.#harness.conversation(id, context);
-      await conversation?.submit({ type: "write", entry: { kind: PLACE_QUEUED_ENTRY }, requestId: `${PLACE_QUEUED_ENTRY}:${first.id}` }, context);
+      await conversation?.submit({ type: "write", entry: { kind: PLACE_QUEUED_ENTRY, model: [] }, requestId: `${PLACE_QUEUED_ENTRY}:${first.id}` }, context);
     }).catch((error) => this.#report(error));
   }
 

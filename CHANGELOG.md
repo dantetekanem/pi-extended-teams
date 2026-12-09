@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.9.0] - 2026-12-08
+
+### Added
+
+- Run external harness agents without Herdr (#78). External harness tiers (such as favorites bound to Claude, Codex, OpenCode, or Amp profiles) still run in a Herdr pane when Herdr answers, and now fall back to a headless background process anywhere else. Headless runs keep the same report files, bounded reads, ownership checks, and fenced cleanup, use a small guard process to tear down the process group if Pi exits or crashes, pass `--print` and `--add-dir` for headless Claude runs, and record the last 4 KiB of CLI stderr and stdout on failure.
+- Expose read-only roster observability events on `pi.events` (#79). Companion Pi extensions can query the active lead session synchronously with `pi-extended-teams:roster-snapshot-request` (version 1) and subscribe to `pi-extended-teams:roster-changed` invalidations without scraping `~/.pi/teams/`. Snapshots separate `counts.outstanding` from `counts.attention`, follow a strict allowlist (IDs, nested lineage, role, model/slot/thinking, active tool, bounded `report_progress` and terminal `summary`, timestamps, and token/context counts — never prompts, transcripts, full report bodies, paths, PIDs, pane IDs, or raw errors), stay reload-safe across detach/reload, and reconcile from disk read-only without creating files or locks. Documented in `docs/roster-observability.md` and `docs/reference.md`.
+
+### Fixed
+
+- Skip recording a failed admission or error notice when a queued spawn is cancelled while its admission failure is already being handled (#79).
+
+### Dependencies
+
+- Update `@earendil-works/chord`, `@earendil-works/pi-durable`, and `@earendil-works/pi-ai` from `1.0.0` to `1.6.1`, adapting the experimental durable agent runtime and tests to the 1.6.1 API (`checkpointWhen` on `defineDoc`, boundary-placing write entries for failed-run queue placement, `ToolExecutionResult.output`, and `@sinclair/typebox` for test schemas) (#80).
+- Update `vitest` 5.1.0 to 5.1.2 (#75), `@types/node` 26.6.6 to 26.6.10 (#71), `actions/setup-node` 7.1.0 to 7.2.0 (#77), and `pnpm/action-setup` 4.3.0 to 6.1.1 (#64).
+
 ## [2.8.1] - 2026-11-26
 
 ### Fixed

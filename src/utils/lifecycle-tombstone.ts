@@ -60,6 +60,7 @@ export interface LifecycleTombstoneLock {
 }
 
 const clearListeners = new Set<(teamName: string, agentName: string, runId: string) => void>();
+const changeListeners = new Set<(teamName: string, agentName: string, runId?: string) => void>();
 
 export function generateLifecycleRunId(): string {
   return crypto.randomUUID();
@@ -164,6 +165,7 @@ export async function withLifecycleTombstoneLock<T>(
 ): Promise<T> {
   const tombstonePath = lifecycleTombstonePath(teamName, agentName);
   let clearedRunId: string | undefined;
+  let changedRunId: string | undefined;
   const result = await withLock(tombstonePath, async () => {
     const lock: LifecycleTombstoneLock = {
       path: tombstonePath,
@@ -192,6 +194,7 @@ export async function withLifecycleTombstoneLock<T>(
           throw new Error(`Refusing to write invalid lifecycle tombstone for ${agentName} in ${teamName}.`);
         }
         atomicWriteJson(tombstonePath, tombstone);
+        changedRunId = tombstone.runId;
         return tombstone;
       },
       updateMatching: (runId, updates) => {
@@ -203,6 +206,7 @@ export async function withLifecycleTombstoneLock<T>(
           timestamps: { ...current.tombstone.timestamps, updatedAt: Date.now() },
         };
         atomicWriteJson(tombstonePath, next);
+        changedRunId = runId;
         return next;
       },
       clearMatching: (runId) => {
@@ -210,10 +214,17 @@ export async function withLifecycleTombstoneLock<T>(
         if (current.status !== "occupied" || current.tombstone.runId !== runId) return false;
         fs.unlinkSync(tombstonePath);
         clearedRunId = runId;
+        changedRunId = runId;
         return true;
       },
     };
     return fn(lock);
+  }).finally(() => {
+    if (changedRunId !== undefined) {
+      for (const listener of changeListeners) {
+        try { listener(teamName, agentName, changedRunId); } catch { /* observers are best-effort */ }
+      }
+    }
   });
   if (clearedRunId) {
     for (const listener of clearListeners) {
@@ -265,4 +276,12 @@ export function onLifecycleTombstoneCleared(
 ): () => void {
   clearListeners.add(listener);
   return () => clearListeners.delete(listener);
+}
+
+/** Observe persisted mutations after the ownership lock has been released. */
+export function onLifecycleTombstoneChanged(
+  listener: (teamName: string, agentName: string, runId?: string) => void
+): () => void {
+  changeListeners.add(listener);
+  return () => changeListeners.delete(listener);
 }

@@ -23,6 +23,8 @@ import { listStoredTeamReportEvents } from "../../src/utils/report-events";
 import { enqueueCompletionGroupDeliveries } from "../../src/results/completion-group-delivery";
 import { shouldSuppressLeadReportInjection } from "../../src/utils/workflow-metadata";
 
+import type { RosterTerminalEntry } from "../../src/orchestration/types";
+import type { RosterQueuedInput } from "../team/roster-observer";
 import type { RunningReadAgent } from "../runtime/types";
 import type { ReadAgentTeardownResult } from "../agents/read-agent-session-lifecycle";
 import type { ShutdownTeammateOptions } from "../team/lifecycle";
@@ -72,6 +74,9 @@ export interface TeamToolsOptions {
   runExternalAgent?: typeof runExternalAgent;
   shutdownTeammate(teamName: string, member: Member, options?: ShutdownTeammateOptions): Promise<ReadAgentTeardownResult>;
   adoptTeamAsLead(teamName: string, ctx?: any): void;
+  onQueueChanged?(teamName: string): void;
+  onTerminalTransition?(teamName: string, entry: RosterTerminalEntry): void;
+  onAdmissionChanged?(teamName?: string): void;
   onCompletionGroupUse?(groupId: string): void;
   buildRoster(teamName: string): Promise<any>;
   isTeammate: boolean;
@@ -100,6 +105,8 @@ export interface TeamToolsRuntime {
   createNestedReadAgentTools(binding: NestedReadAgentToolBinding): any[];
   nestedChildSnapshot(binding: NestedReadAgentToolBinding): NestedChildSnapshot;
   cancelQueuedAgent(teamName: string, agentName: string): boolean | Promise<boolean>;
+  listPublicQueuedSpawns(teamName: string): RosterQueuedInput[];
+  pendingAdmissionCount(teamName?: string): number;
   hasPendingWork(): boolean;
   closeAdmission(): void;
   resumeQueues(): void;
@@ -137,12 +144,22 @@ interface QueuedReadSpawn {
   groupSettlement?: Promise<void>;
 }
 
+function queuedRosterFields({ member }: QueuedReadSpawn) {
+  return {
+    name: member.name, role: member.role || member.agentType || "read", model: member.model,
+    modelSlot: member.modelSlot, thinking: member.thinking, runId: member.lifecycleRunId,
+    parentAgentName: member.parentAgentName, parentRunId: member.parentLifecycleRunId, groupId: member.completionGroup?.groupId,
+  };
+}
+
 export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamToolsRuntime {
   if (options.isTeammate) {
     return {
       createNestedReadAgentTools: () => [],
       nestedChildSnapshot: () => ({ running: 0, queued: 0 }),
       cancelQueuedAgent: () => false,
+      listPublicQueuedSpawns: () => [],
+      pendingAdmissionCount: () => 0,
       hasPendingWork: () => false,
       closeAdmission: () => {},
       resumeQueues: () => {},
@@ -423,19 +440,28 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
   let lifecycleProbeCleanedUp = false;
   let shutdownStarted = false;
   const closeAdmission = () => { lifecycleProbeCleanedUp = true; };
-  const admissions = new Set<Promise<void>>();
-  async function trackAdmission<T>(action: () => Promise<T>): Promise<T> {
+  const admissions = new Map<Promise<void>, string>();
+  function pendingAdmissionCount(teamName?: string): number {
+    const matches = (name: string) => !name.startsWith("prompt-build-") && (!teamName || name === teamName);
+    let count = 0;
+    for (const name of admissions.values()) if (matches(name)) count++;
+    // Checkpoint preparations triggered by the queue are still counted as queued.
+    return count;
+  }
+  async function trackAdmission<T>(teamName: string, action: () => Promise<T>): Promise<T> {
     if (lifecycleProbeCleanedUp) throw new Error("Agent session is closing; admission cancelled.");
     let settle!: () => void;
     const settled = new Promise<void>(resolve => {
       settle = resolve;
     });
-    admissions.add(settled);
+    admissions.set(settled, teamName);
+    options.onAdmissionChanged?.(teamName);
 
     try {
       return await action();
     } finally {
       admissions.delete(settled);
+      options.onAdmissionChanged?.(teamName);
       settle();
     }
   }
@@ -457,7 +483,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     }
     let deadline: ReturnType<typeof setTimeout> | undefined;
     const admissionSettlement = Promise.race([
-      Promise.all([...admissions]),
+      Promise.all(admissions.keys()),
       new Promise<never>((_resolve, reject) => {
         deadline = setTimeout(() => reject(new Error("Agent admissions are still settling during shutdown.")), 2_500);
         deadline.unref?.();
@@ -475,6 +501,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
   function setReadQueue(teamName: string, queue: QueuedReadSpawn[]): void {
     if (queue.length > 0) queuedReadSpawnsByTeam.set(teamName, queue);
     else queuedReadSpawnsByTeam.delete(teamName);
+    options.onQueueChanged?.(teamName);
   }
 
   function findQueuedReadSpawn(teamName: string, params: any): QueuedReadSpawn | undefined {
@@ -501,6 +528,15 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     });
   }
 
+  function recordQueuedTerminal(queued: QueuedReadSpawn): void {
+    if (queued.launchCommitted) return;
+    const status = queued.admissionError !== undefined ? "failed" : "cancelled";
+    options.onTerminalTransition?.(queued.teamName, {
+      ...queuedRosterFields(queued), id: `queue:${queued.id}`, queueId: queued.id,
+      status, outcome: status, completedAt: Date.now(),
+    });
+  }
+
   function removeQueuedReadSpawnById(
     teamName: string,
     id: string,
@@ -509,6 +545,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     const queue = readQueue(teamName);
     const removed = queue.find((queued) => queued.id === id);
     if (!removed) return undefined;
+    if (settlePendingAcceptance) recordQueuedTerminal(removed);
     setReadQueue(teamName, queue.filter((queued) => queued.id !== id));
     releaseNestedReadName(teamName, removed.member.name, removed.nameReservationId);
     if (settlePendingAcceptance && removed.pendingChildAcceptance) {
@@ -525,6 +562,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     const queue = readQueue(teamName);
     const removed = queue.filter((queued) => queued.member.name === name);
     if (removed.length === 0) return [];
+    for (const queued of removed) recordQueuedTerminal(queued);
     setReadQueue(teamName, queue.filter((queued) => queued.member.name !== name));
     for (const queued of removed) {
       releaseNestedReadName(teamName, queued.member.name, queued.nameReservationId);
@@ -808,10 +846,16 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     reserveReadAdmission(teamName, key, member.role || "read");
     const controller = member.checkpointAssignment ? new AbortController() : undefined;
     let settleCheckpoint = () => {};
-    if (controller) checkpointAdmissions.set(key, { controller, settled: new Promise<void>(resolve => { settleCheckpoint = resolve; }) });
+    if (controller) {
+      checkpointAdmissions.set(key, { controller, settled: new Promise<void>(resolve => { settleCheckpoint = resolve; }) });
+      options.onAdmissionChanged?.(teamName);
+    }
     const checkpointSignal = controller ? AbortSignal.any([controller.signal, AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]) : undefined;
     const finishCheckpoint = () => {
-      if (controller && checkpointAdmissions.get(key)?.controller === controller) checkpointAdmissions.delete(key);
+      if (controller && checkpointAdmissions.get(key)?.controller === controller) {
+        checkpointAdmissions.delete(key);
+        options.onAdmissionChanged?.(teamName);
+      }
       settleCheckpoint();
     };
     const assertAdmissionPending = () => { checkpointSignal?.throwIfAborted(); assertPending?.(); };
@@ -960,7 +1004,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
             queued.member.joinedAt = Date.now();
             await startReadAgentMember(teamName, queued.member, queued.prompt, queued.ctx,
               queued.nameReservationId, false, queued.pendingChildAcceptance, assertPending, queued.signal,
-              () => { queued.launchCommitted = true; });
+              () => { queued.launchCommitted = true; options.onQueueChanged?.(teamName); });
             removeQueuedReadSpawnById(teamName, queued.id, false);
             progressed = true;
           } catch (error) {
@@ -971,6 +1015,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
               queued.quarantineError = "Lifecycle quarantine appeared before admission.";
               continue;
             }
+            if (!readQueue(teamName).some(item => item.id === queued.id)) continue;
             queued.admissionError = error instanceof Error ? error.message : String(error);
             failedAdmissionsByTeam.set(teamName, [...(failedAdmissionsByTeam.get(teamName) ?? []), queued].slice(-20));
             const removed = removeQueuedReadSpawnById(teamName, queued.id);
@@ -1349,7 +1394,8 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
   }
   pi.events?.on?.("pi-extended-teams:orchestration-request", (payload: any) => {
     if (payload?.type !== "ensure_team" && payload?.type !== "spawn_teammate_once") return handleOrchestrationRequest(payload);
-    return trackAdmission(() => withPublicScope(String(payload?.params?.team_name || ""), () => handleOrchestrationRequest(payload)))
+    const targetTeam = String(payload?.params?.team_name || "");
+    return trackAdmission(targetTeam, () => withPublicScope(targetTeam, () => handleOrchestrationRequest(payload)))
       .catch(error => emitOrchestrationResponse(payload?.requestId, payload?.type, { ok: false, error: error instanceof Error ? error.message : String(error) }));
   });
 
@@ -1365,7 +1411,8 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
   }
 
   function spawnPublicAgent(params: any, ctx: any, signal?: AbortSignal): Promise<{ content: any[]; details: any }> {
-    return trackAdmission(() => withPublicScope(currentSessionAgentGroupName(ctx), () => spawnPublicAgentInScope(params, ctx, signal)));
+    const targetTeam = currentSessionAgentGroupName(ctx);
+    return trackAdmission(targetTeam, () => withPublicScope(targetTeam, () => spawnPublicAgentInScope(params, ctx, signal)));
   }
 
   async function spawnPublicAgentInScope(params: any, ctx: any, signal?: AbortSignal): Promise<{ content: any[]; details: any }> {
@@ -1404,7 +1451,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
   };
 
   function spawnNestedReadAgent(params: any, binding: NestedReadAgentToolBinding, context = "spawn_agent", peerPlan?: string) {
-    return trackAdmission(() => spawnNestedReadAgentInScope(params, binding, context, peerPlan));
+    return trackAdmission(binding.teamName, () => spawnNestedReadAgentInScope(params, binding, context, peerPlan));
   }
 
   async function spawnNestedReadAgentInScope(
@@ -1527,7 +1574,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
   pi.registerTool({
     ...publicTeamToolMetadata.spawn_swarm_agents,
     async execute(_toolCallId: string, params: any, _signal: AbortSignal, _onUpdate: any, ctx: any) {
-      return trackAdmission(async () => {
+      return trackAdmission(currentSessionAgentGroupName(ctx), async () => {
         if (options.isTeammate) throw new Error("Only the lead session can spawn agents.");
         if (!ctx) throw new Error("No active Pi session context is available for spawn_swarm_agents.");
         rejectDirectModelSelection(params, "spawn_swarm_agents");
@@ -1619,6 +1666,10 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
   return {
     createNestedReadAgentTools,
     nestedChildSnapshot,
+    pendingAdmissionCount,
+    listPublicQueuedSpawns: teamName => readQueue(teamName).map(queued => ({
+      ...queuedRosterFields(queued), id: queued.id, queuedAt: queued.requestedAt, launchCommitted: queued.launchCommitted,
+    })),
     closeAdmission,
     hasPendingWork: () => (
       admissions.size > 0

@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import { promises as files, constants as fsConstants } from "node:fs";
 import os from "node:os";
@@ -79,22 +79,50 @@ function outcome(value: unknown): value is ExternalHarnessOutcome {
   return value === "succeeded" || value === "blocked" || value === "failed" || value === "cancelled";
 }
 
+const liveProcessGroups = new Set<number>();
+function killLiveProcessGroups() {
+  for (const pid of liveProcessGroups) {
+    try { process.kill(-pid, "SIGKILL"); } catch { /* Exit cleanup is best-effort and must remain synchronous. */ }
+  }
+}
+function registerProcessGroup(pid: number) {
+  liveProcessGroups.add(pid);
+  if (liveProcessGroups.size === 1) process.on("exit", killLiveProcessGroups);
+}
+function unregisterProcessGroup(pid: number) {
+  liveProcessGroups.delete(pid);
+  if (liveProcessGroups.size === 0) process.off("exit", killLiveProcessGroups);
+}
+
+/** A file tool can expose a JSON artifact before its single write lands: empty or cut off. */
+class UnfinishedArtifactError extends Error {}
+
 async function boundedJson(filename: string, maxBytes: number): Promise<Record<string, unknown>> {
   const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | fsConstants.O_NONBLOCK;
   const handle = await files.open(filename, flags);
   try {
     const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > maxBytes || stat.size === 0) throw new Error(`Invalid or oversized artifact: ${filename}`);
+    if (!stat.isFile() || stat.size > maxBytes) throw new Error(`Invalid or oversized artifact: ${filename}`);
+    if (stat.size === 0) throw new UnfinishedArtifactError(`Empty artifact: ${filename}`);
     const bytes = Buffer.alloc(stat.size);
     const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
-    if (bytesRead !== bytes.length) throw new Error(`Incomplete artifact: ${filename}`);
-    return object(JSON.parse(bytes.toString("utf8")));
+    if (bytesRead !== bytes.length) throw new UnfinishedArtifactError(`Incomplete artifact: ${filename}`);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(bytes.toString("utf8"));
+    } catch (error) {
+      throw new UnfinishedArtifactError(`Unfinished JSON artifact: ${filename}: ${String(error)}`);
+    }
+    return object(parsed);
   } finally {
     await handle.close();
   }
 }
 
 export function createExternalHarnessRun({ profile, cwd, prompt, runId, agentName, onPane, transport = cli, herdrEnv = process.env.HERDR_ENV === "1" }: RunOptions) {
+  let child: ChildProcess | undefined;
+  let processTransport = false;
+  let processGone = false;
   let paneId: string | undefined;
   let terminalId: string | undefined;
   let splitAttempted = false;
@@ -121,23 +149,34 @@ export function createExternalHarnessRun({ profile, cwd, prompt, runId, agentNam
   let capacityPath: string | undefined;
   let agentStartFailureCode: string | undefined;
   let startupDiagnosticPath: string | undefined;
+  let stderrTail = Buffer.alloc(0);
+  let outputTail = Buffer.alloc(0);
+  let streamsClosed: Promise<void> | undefined;
+  let exitDiagnostic: Promise<string> | undefined;
+  let unfinishedMarkerSince: number | undefined;
 
   function settle(value: ExternalHarnessResult | Error) {
     if (settled) return;
     settled = true;
+    if (processGroupId !== undefined) unregisterProcessGroup(processGroupId);
     watcher?.close();
     if (fallback) clearInterval(fallback);
     if (value instanceof Error) rejectResult(value);
     else resolveResult(value);
   }
 
-  async function checkCompletion() {
+  async function checkCompletion(final = false) {
     if (settled || !markerPath || !reportPath) return;
     let marker: Record<string, unknown>;
     try {
       marker = await boundedJson(markerPath, 4096);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      // A write in place lands within milliseconds. Read again until the grace ends or the process exits.
+      if (error instanceof UnfinishedArtifactError && !final) {
+        unfinishedMarkerSince ??= Date.now();
+        if (Date.now() - unfinishedMarkerSince < 2000) return;
+      }
       settle(new Error(`Invalid external completion: ${String(error)}`));
       return;
     }
@@ -170,11 +209,14 @@ export function createExternalHarnessRun({ profile, cwd, prompt, runId, agentNam
 
   function processExited(): boolean {
     if (processGroupId === undefined) return false;
+    if (processGone) return true;
     try {
       process.kill(-processGroupId, 0);
       return false;
     } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "ESRCH";
+      const gone = (error as NodeJS.ErrnoException).code === "ESRCH";
+      if (processTransport && gone) processGone = true;
+      return gone;
     }
   }
 
@@ -198,8 +240,29 @@ export function createExternalHarnessRun({ profile, cwd, prompt, runId, agentNam
     await checkCapacity();
     if (settled || !processExited()) return;
     // Re-read after exit proof so a final marker written during the first read wins.
-    await checkCompletion();
-    if (!settled) settle(new Error("External harness process exited without an explicit report."));
+    await checkCompletion(true);
+    if (!settled) {
+      // Concurrent checks share one retention, so the error always names the saved tails.
+      exitDiagnostic ??= (async () => {
+        // Let the last buffered output arrive; a lingering descendant cannot hold this open for long.
+        if (streamsClosed) await Promise.race([streamsClosed, new Promise(resolve => setTimeout(resolve, 1000))]);
+        const parts = await Promise.all([retainTail("stderr.log", stderrTail, "Stderr"), retainTail("output.log", outputTail, "Output")]);
+        return parts.join("");
+      })();
+      const diagnostic = await exitDiagnostic;
+      if (!settled) settle(new Error(`External harness process exited without an explicit report.${diagnostic}`));
+    }
+  }
+
+  async function retainTail(name: string, tail: Buffer, label: string): Promise<string> {
+    if (!tail.length || !directory) return "";
+    const filename = path.join(directory, name);
+    try {
+      await files.writeFile(filename, tail, { mode: 0o600, flag: "wx" });
+      return ` ${label}: ${filename}.`;
+    } catch {
+      return "";
+    }
   }
 
   function observe() {
@@ -296,8 +359,85 @@ export function createExternalHarnessRun({ profile, cwd, prompt, runId, agentNam
     }
   }
 
+  async function startProcess(args: string[], launchPrompt: string) {
+    processTransport = true;
+    // A pane has a TTY; a direct child needs the CLI's non-interactive mode.
+    const argv = [...args];
+    if (profile.kind === "claude") {
+      if (!argv.includes("--print") && !argv.includes("-p")) argv.push("--print");
+      // Nobody can approve access to the private run folder headlessly, so it must start within reach.
+      argv.push("--add-dir", directory!);
+    } else if (profile.kind === "codex" && argv.includes("exec")) {
+      if (!argv.includes("-")) argv.push("-");
+    } else if (profile.kind === "opencode" && argv.includes("run")) {
+      argv.push(launchPrompt);
+    } else if (!(profile.kind === "amp" && (argv.includes("--execute") || argv.includes("-x")))) {
+      throw new Error(`External harness ${profile.kind} process requires non-interactive args (codex exec, opencode run, amp --execute/-x); received ${JSON.stringify(args)}.`);
+    }
+    if (stopped) throw new Error("External harness startup stopped.");
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("HERDR_") && key !== "PI_EXTENDED_TEAMS_HERDR_RESUME"));
+    try {
+      await files.writeFile(path.join(directory!, "launch.json"), JSON.stringify({ runId, command: profile.command, argv }), { mode: 0o600, flag: "wx" });
+      // Checked here so a missing CLI keeps its startup diagnostic; the guard only launches what exists.
+      if (path.isAbsolute(profile.command)) await files.access(profile.command, fsConstants.X_OK);
+      if (stopped) throw new Error("External harness startup stopped.");
+      // The guard leads this detached process group and runs the CLI inside it with these pipes. It ends
+      // the group when Pi's IPC channel closes, so a signal or crash that skips the exit hook still stops it.
+      const guard = path.join(__dirname, "external-process-guard.mjs");
+      child = spawn(process.execPath, [guard, profile.command, ...argv], { cwd, env, detached: true, stdio: ["pipe", "pipe", "pipe", "ipc"] });
+      const keepTail = (append: (bytes: Buffer) => void) => (chunk: Buffer | string) => {
+        try {
+          append(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        } catch { /* Diagnostics must never interfere with child execution. */ }
+      };
+      child.stdout?.on("data", keepTail(bytes => { outputTail = Buffer.concat([outputTail, bytes]).subarray(-4096); }));
+      child.stderr?.on("data", keepTail(bytes => { stderrTail = Buffer.concat([stderrTail, bytes]).subarray(-4096); }));
+      streamsClosed = new Promise(resolve => child!.once("close", () => resolve()));
+      child.stdin?.on("error", () => {});
+      await new Promise<void>((resolve, reject) => {
+        child!.once("spawn", resolve);
+        child!.on("error", reject);
+      });
+      processGroupId = child.pid;
+      if (!processGroupId) throw new Error("Missing process identity");
+      registerProcessGroup(processGroupId);
+      child.once("exit", () => unregisterProcessGroup(processGroupId!));
+      child.stdin?.end(profile.kind === "opencode" ? undefined : launchPrompt);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "unknown";
+      const diagnostic = path.join(directory!, "startup-failure.json");
+      try {
+        await files.writeFile(diagnostic, JSON.stringify({ runId, harness: profile.kind, stage: "process_start", code, command: profile.command }), { mode: 0o600, flag: "wx" });
+        startupDiagnosticPath = diagnostic;
+      } catch { /* Startup error still names the command. */ }
+      throw new Error(`External harness command ${profile.command} failed to start: ${code}.${startupDiagnosticPath ? ` Startup diagnostic: ${startupDiagnosticPath}.` : ""}`);
+    }
+    if (stopped) throw new Error("External harness startup stopped.");
+    observe();
+  }
+
+  async function closeTransport() {
+    if (!processTransport) return closeOwnedPane();
+    if (cleanupComplete || !processGroupId) return;
+    if (!processExited()) {
+      try {
+        process.kill(-processGroupId, "SIGKILL");
+      } catch (error) {
+        // The group may disappear between the probe and the signal. Only a
+        // confirmed absence (here or on the bounded recheck below) permits cleanup.
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") processGone = true;
+      }
+    }
+    const deadline = Date.now() + 2000;
+    while (!processExited() && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    if (!processExited()) throw new Error(`External harness process exit is not confirmed; cleanup remains fenced. Artifacts retained at ${directory}.`);
+    cleanupComplete = true;
+    if (processGroupId !== undefined) unregisterProcessGroup(processGroupId);
+  }
+
   async function performStart() {
-    if (!herdrEnv) throw new Error("External harness requires Herdr (HERDR_ENV=1).");
     if (!/^[a-z][a-z0-9_-]{0,31}$/.test(agentName)) throw new Error("Invalid Herdr agent name.");
     if (!/^[a-zA-Z0-9._-]{1,128}$/.test(runId) || !Array.isArray(profile.args) || !["claude", "opencode", "amp", "codex"].includes(profile.kind)) throw new Error("Invalid external harness run/profile.");
     if (Buffer.byteLength(prompt) > 128 * 1024 || Buffer.byteLength(profile.instructions) > 128 * 1024) throw new Error("External harness prompt is too large.");
@@ -326,8 +466,17 @@ export function createExternalHarnessRun({ profile, cwd, prompt, runId, agentNam
     const template = await files.readFile(path.join(__dirname, "../prompts/external-harness.md"), "utf8");
     const values: Record<string, string> = { instructions: profile.instructions, runId, promptPath, reportPath, completionPath: markerPath };
     const launchPrompt = template.replace(/\{\{(instructions|runId|promptPath|reportPath|completionPath)\}\}/g, (_match, name: string) => values[name]);
-    const caller = object((await transport.call("pane", "current", "--current")).pane);
-    const layout = object((await transport.call("pane", "layout", "--current")).layout);
+    if (!herdrEnv) return startProcess(args, launchPrompt);
+    let caller: Record<string, unknown>;
+    let layout: Record<string, unknown>;
+    try {
+      caller = object((await transport.call("pane", "current", "--current")).pane);
+      layout = object((await transport.call("pane", "layout", "--current")).layout);
+      if (typeof caller.pane_id !== "string" || !Array.isArray(layout.panes)) throw new Error("No usable Herdr pane");
+    } catch {
+      // No side effects have happened in Herdr yet; safe to choose the child transport.
+      return startProcess(args, launchPrompt);
+    }
     const panes = Array.isArray(layout.panes) ? layout.panes : [];
     const current = panes.find(item => object(item).pane_id === caller.pane_id) as Record<string, unknown> | undefined;
     const rect = current?.rect ? object(current.rect) : {};
@@ -369,7 +518,7 @@ export function createExternalHarnessRun({ profile, cwd, prompt, runId, agentNam
       const failure = new Error(`${String(error)}${diagnosticReference}${directory ? ` Artifacts retained at ${directory}.` : ""}`);
       settle(failure);
       try {
-        await closeOwnedPane();
+        await closeTransport();
       } catch {
         // stop() must surface unresolved cleanup to the owner.
       }
@@ -389,7 +538,7 @@ export function createExternalHarnessRun({ profile, cwd, prompt, runId, agentNam
         // Startup owns its error.
       }
       settle(new Error("External harness stopped before an explicit result."));
-      await closeOwnedPane();
+      await closeTransport();
     })().catch(error => {
       stopping = undefined;
       throw error;
@@ -400,6 +549,7 @@ export function createExternalHarnessRun({ profile, cwd, prompt, runId, agentNam
   async function control(action: "focus" | "message" | "interrupt", content?: string) {
     if (!starting) throw new Error("External harness has not started.");
     await starting;
+    if (processTransport) throw new Error("External harness process does not support interactive controls.");
     if (stopped || processExited() || !(await ownedPane()) || stopped) throw new Error("External harness agent identity changed or stopped.");
     if (action === "focus") await transport.call("agent", "focus", agentName);
     else if (action === "message") await transport.call("agent", "prompt", agentName, content!);
@@ -407,6 +557,7 @@ export function createExternalHarnessRun({ profile, cwd, prompt, runId, agentNam
   }
 
   return {
+    get isProcessTransport() { return processTransport; },
     get reportPath() { return reportPath; },
     get startupDiagnosticPath() { return startupDiagnosticPath; },
     start, result, stop,

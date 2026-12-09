@@ -1,6 +1,6 @@
 # pi-extended-teams
 
-pi-extended-teams runs read and write agents inside Pi, with eight configurable tiers and a live view of their work. Optional external harnesses run in Herdr panes. Agents have separate conversations and return their results to the session that spawned them.
+pi-extended-teams runs read and write agents inside Pi, with eight configurable tiers and a live view of their work. Optional external harnesses run in Herdr panes, or headless in the background outside Herdr. Agents have separate conversations and return their results to the session that spawned them.
 
 [![pi-extended-teams demo](assets/pi-extended-teams-demo.gif)](assets/pi-extended-teams-demo.gif)
 
@@ -16,7 +16,7 @@ pi-extended-teams runs read and write agents inside Pi, with eight configurable 
 
 - Direct agent-to-agent messaging lets readers send findings straight to writers. Spawned groups receive a shared assignment snapshot, and native Pi agents can wait up to 60 seconds for a clarification reply without polling.
 
-- Follow native Pi agents from the editor. The activity card shows progress, tier, model, elapsed time, and context usage. Down opens the transcript, with theme-aware panels, configurable colors, and expandable tool results. External agents appear in the activity view; `h` focuses their Herdr pane.
+- Follow native Pi agents from the editor. The activity card shows progress, tier, model, elapsed time, and context usage. Down opens the transcript, with theme-aware panels, configurable colors, and expandable tool results. External agents appear in the activity view; inside Herdr, `h` focuses their pane.
 
 - Mouse-wheel and Page Up/Page Down scrolling works inside Herdr, too. Press End to follow live output again.
 
@@ -56,11 +56,11 @@ Run `/pi-extended-teams-onboard` for setup recommendations, then ask for what yo
 
 ## External harnesses
 
-External runs require Herdr and an installed CLI. Ask your model to read [the external harness setup guide](docs/external-harnesses.md) to configure profiles in `~/.pi/agent/pi-extended-teams/settings.json`.
+External runs need an installed CLI. Inside Herdr each run gets a sibling pane; elsewhere the CLI runs headless, so its profile must let it work without asking for approval. Ask your model to read [the external harness setup guide](docs/external-harnesses.md) to configure profiles in `~/.pi/agent/pi-extended-teams/settings.json`.
 
 Set `favoriteModels.<tier>.harness` to a profile name for automatic selection. Spawn calls select only `model_slot`; `harness` overrides are rejected. The existing picker displays the harness and its arguments. Unbound tiers stay native; missing external prerequisites fail without falling back to Pi.
 
-External agents write private temporary report artifacts. Pi validates and saves the report before notifying the spawning owner; Herdr idle/done alone does not count as completion. Pi does not mirror external transcripts, tool activity, tokens, or cost. Assigned checks, automatic repair, checkpoints, and batch-report grouping remain native-only.
+External agents write private temporary report artifacts. Pi validates and saves the report before notifying the spawning owner; an idle or finished CLI alone does not count as completion. Pi does not mirror external transcripts, tool activity, tokens, or cost. Assigned checks, automatic repair, checkpoints, and batch-report grouping remain native-only.
 
 ## Documentation
 

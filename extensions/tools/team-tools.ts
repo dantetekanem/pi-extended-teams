@@ -50,6 +50,7 @@ import {
 
 import { publicTeamToolMetadata } from "./public-team-tools";
 import { resolveExternalHarness } from "../../src/utils/external-harness-config";
+import { agyBinding, expectedAgySlot } from "../../src/utils/agy-profile";
 import { runExternalAgent } from "../agents/external-agent";
 import { formatPeerPlan } from "../team/roster";
 
@@ -110,6 +111,8 @@ interface SpawnTeammateOptions {
   once?: boolean;
   signal?: AbortSignal;
   completionGroup?: CompletionGroupBinding;
+  /** Keep an explicit native binding through asynchronous group admission. */
+  agySnapshot?: Member["externalHarness"];
   nestedParent?: {
     teamName: string;
     name: string;
@@ -189,18 +192,34 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
 
   function externalHarnessForSpawn(params: any, ctx: any) {
     const slot = requireSpawnLevel(params, "spawn_agent");
+    const expected = expectedAgySlot(slot);
+    const mismatched = () => new Error(`Native Antigravity routing for ${slot} no longer matches its saved binding; no fallback was attempted.`);
     const harness = loadSettings().favoriteModels[slot]?.harness;
-    if (harness === undefined) return undefined;
+    if (harness === undefined) {
+      if (expected) throw mismatched();
+      return undefined;
+    }
     if (hasNativeChildPolicy(ctx?.sessionManager)) throw new Error("Native child policy cannot admit an external harness.");
     if (!harness.trim()) throw new Error(`Favorite tier "${slot}" harness must name an external profile.`);
-    if (process.env.HERDR_ENV !== "1") throw new Error("External harnesses require Herdr; no native fallback is performed.");
     if (shouldSuppressLeadReportInjection({ metadata: operationMetadataFromParams(params) })) {
       throw new Error("External harnesses do not support workflow-owned report suppression.");
     }
-    const unsupported = ["checks", "repair", "checkpoint", "continue_from", "completion_group"].filter(key => params[key] !== undefined);
+    const unsupported = ["checks", "repair", "checkpoint", "continue_from"].filter(key => params[key] !== undefined);
     if (params.allow_nested_read_agents === true) unsupported.push("allow_nested_read_agents");
     if (unsupported.length) throw new Error(`External harnesses do not support ${unsupported.join(", ")}.`);
-    return resolveExternalHarness(harness, { modelSlot: slot });
+    const profile = resolveExternalHarness(harness, { modelSlot: slot });
+    if (expected) {
+      if (profile.kind !== "agy") throw mismatched();
+      const { model, effort } = agyBinding(profile.args);
+      if (expected.model !== model || expected.effort !== effort) throw mismatched();
+    }
+    if (profile.kind === "agy") {
+      if (params.session_context === "lazy" || params.plan_mode_required === true) throw new Error("Native Antigravity slots do not admit Pi context lending or a Pi plan-mode requirement.");
+    } else {
+      if (process.env.HERDR_ENV !== "1") throw new Error("External harnesses require Herdr; no native fallback is performed.");
+      if (params.completion_group !== undefined) throw new Error("External harnesses do not support completion groups.");
+    }
+    return profile;
   }
 
   function configuredFavoriteModelForSpawn(params: any, ctx: any, context = "spawn_agent"): string | undefined {
@@ -1052,8 +1071,8 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
   }
 
   async function spawnTeammate(params: any, ctx: any, spawnOptions: SpawnTeammateOptions = {}): Promise<{ content: any[]; details: any }> {
-    const externalHarness = externalHarnessForSpawn(params, ctx);
-    if (externalHarness && spawnOptions.completionGroup) throw new Error("External harnesses do not support completion groups.");
+    const externalHarness = spawnOptions.agySnapshot ?? externalHarnessForSpawn(params, ctx);
+    if (externalHarness && externalHarness.kind !== "agy" && spawnOptions.completionGroup) throw new Error("External harnesses do not support completion groups.");
     const checkpointAssignment = createCheckpointAssignment(params.checkpoint, params.prompt, params.continue_from);
     const assignedChecks = normalizeCheckPolicy(params.checks);
     const repairPolicy = normalizeRepairPolicy(params.repair);
@@ -1267,7 +1286,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     options.renderReadAgentStatus();
     const debugSuffix = debugLogPath ? ` Debug log: ${debugLogPath}.` : "";
     return {
-      content: [{ type: "text", text: `${role === "write" ? "Edit agent" : "Read teammate"} ${params.name} ${externalHarness ? `is starting ${externalHarness.kind} in Herdr` : "started in-process and is followable from Pi"}.${debugSuffix}` }],
+      content: [{ type: "text", text: `${role === "write" ? "Edit agent" : "Read teammate"} ${params.name} ${externalHarness ? externalHarness.kind === "agy" ? "is starting native Antigravity" : `is starting ${externalHarness.kind} in Herdr` : "started in-process and is followable from Pi"}.${debugSuffix}` }],
       details: spawnResolutionDetails(member, params, resolved, {
         mode: externalHarness ? "external-harness" : "in-process", terminalId: null, queued: false, debugLogPath, sessionContextAvailable,
       }),
@@ -1373,16 +1392,17 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     if (options.isTeammate) throw new Error("Only the lead session can spawn agents.");
     if (!ctx) throw new Error("No active Pi session context is available for spawn_agent.");
 
-    externalHarnessForSpawn(params, ctx);
+    const initialHarness = externalHarnessForSpawn(params, ctx);
+    const agySnapshot = initialHarness?.kind === "agy" ? initialHarness : undefined;
     params = { ...params, checkpoint: createCheckpointAssignment(params.checkpoint, params.prompt, params.continue_from)?.policy };
     const name = paths.sanitizeName(params.continue_from === undefined ? params.name || generatedAgentName() : freshContinuationName(params.name || "agent"));
-    const sessionDefaultModel = configuredFavoriteModelForSpawn(params, ctx);
+    const sessionDefaultModel = agySnapshot ? undefined : configuredFavoriteModelForSpawn(params, ctx);
     const sessionName = await ensureCurrentSessionAgentGroup(ctx, sessionDefaultModel);
     const result = await spawnTeammate({
       ...params,
       name,
       team_name: sessionName,
-    }, ctx, { allowNestedReadAgents: params.allow_nested_read_agents === true, signal });
+    }, ctx, { allowNestedReadAgents: params.allow_nested_read_agents === true, signal, agySnapshot });
 
     const outcome = result.details.queued
       ? `Agent ${name} queued at position ${result.details.queuePosition}.`
@@ -1538,17 +1558,19 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
         const groupPolicy = normalizeCompletionGroupPolicy(params.completion_group);
         const sessionId = getPiSessionId(ctx);
         if (groupPolicy && (!sessionId || !_toolCallId?.trim())) throw new Error("Completion groups require a bound session and runtime submission identity.");
+        const agySnapshots: Array<Member["externalHarness"]> = [];
         const mergedAgents = params.agents.map((agent: any, index: number) => {
           rejectDirectModelSelection(agent, `spawn_swarm_agents agent ${index + 1}`);
           const merged = mergeSwarmAgentParams(params.defaults || {}, agent);
-          externalHarnessForSpawn({ ...merged, ...(groupPolicy ? { completion_group: groupPolicy } : {}) }, ctx);
+          const profile = externalHarnessForSpawn({ ...merged, ...(groupPolicy ? { completion_group: groupPolicy } : {}) }, ctx);
+          agySnapshots[index] = profile?.kind === "agy" ? profile : undefined;
           merged.checkpoint = createCheckpointAssignment(merged.checkpoint, merged.prompt, merged.continue_from)?.policy;
           if (merged.continue_from !== undefined) merged.name = freshContinuationName(merged.name || "agent", JSON.stringify([sessionId, _toolCallId, index, merged.continue_from]));
           return merged;
         });
-        const defaultModel = configuredFavoriteModelForSpawn(mergedAgents[0], ctx, "spawn_swarm_agents");
+        const defaultModel = agySnapshots[0] ? undefined : configuredFavoriteModelForSpawn(mergedAgents[0], ctx, "spawn_swarm_agents");
         for (let index = 0; index < mergedAgents.length; index += 1) {
-          configuredFavoriteModelForSpawn(mergedAgents[index], ctx, `spawn_swarm_agents agent ${mergedAgents[index].name || index + 1}`);
+          if (!agySnapshots[index]) configuredFavoriteModelForSpawn(mergedAgents[index], ctx, `spawn_swarm_agents agent ${mergedAgents[index].name || index + 1}`);
         }
         const sessionName = await ensureCurrentSessionAgentGroup(ctx, defaultModel);
         const names = mergedAgents.map((agent: any, index: number) => paths.sanitizeName(agent.name || (groupPolicy
@@ -1594,7 +1616,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
               ...merged,
               name,
               team_name: sessionName,
-            }, ctx, { peerPlan, allowNestedReadAgents: merged.allow_nested_read_agents === true, completionGroup: group?.binding(index), signal: _signal });
+            }, ctx, { peerPlan, allowNestedReadAgents: merged.allow_nested_read_agents === true, completionGroup: group?.binding(index), signal: _signal, agySnapshot: agySnapshots[index] });
             spawned.push({ ...result.details, name });
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);

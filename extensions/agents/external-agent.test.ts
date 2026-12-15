@@ -10,6 +10,10 @@ import * as messaging from "../../src/utils/messaging";
 import { AgentInbox } from "../../src/utils/agent-inbox";
 import { readLifecycleTombstone } from "../../src/utils/lifecycle-tombstone";
 import type { Member } from "../../src/utils/models";
+import { CompletionGroup } from "../../src/results/completion-group";
+import * as settings from "../../src/utils/settings";
+import * as externalProfiles from "../../src/utils/external-harness-config";
+import { registerTeamTools } from "../tools/team-tools";
 import type { RunningReadAgent } from "../runtime/types";
 import { runExternalAgent } from "./external-agent";
 import * as piRuntimeApi from "../internal/pi-runtime-api";
@@ -29,8 +33,11 @@ beforeEach(() => {
   vi.spyOn(paths, "inboxPath").mockImplementation((team, name) => path.join(root, team, "inboxes", `${name}.json`));
   vi.spyOn(paths, "lifecycleTombstonePath").mockImplementation((team, name) => path.join(root, team, "lifecycle", `${name}.json`));
   vi.spyOn(paths, "reportFilesDir").mockReturnValue(path.join(root, "reports"));
+  vi.spyOn(paths, "taskDir").mockImplementation(team => path.join(root, "tasks", team));
+  vi.spyOn(paths, "leadSessionPath").mockImplementation(team => path.join(root, team, "lead-session.json"));
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   fs.rmSync(root, { recursive: true, force: true });
 });
@@ -105,6 +112,123 @@ async function setup(parentRun?: string) {
   const complete = () => resolve({ outcome: "succeeded", content: "Reviewed the assigned source", artifacts: [] });
   return { member, control, states, options, launch, complete, fail: reject, lifecycle };
 }
+
+// Opt in with PI_TEST_NATIVE_AGY=1. Only synthetic files are sent to the installed CLI's native account.
+const nativeTest = it.skipIf(process.env.PI_TEST_NATIVE_AGY !== "1" || process.platform !== "darwin");
+const agyFixture = (cwd: string, parent: Member, role: "read" | "write", name: string): Member => ({
+  ...parent, cwd, name, role, agentId: `${name}@test`, modelSlot: role === "read" ? "read-analyze" : "write-system",
+  externalHarness: { kind: "agy", name: "fixture-agy", command: path.join(os.homedir(), ".local", "bin", "agy"), args: ["--model", "gemini-4-neon", "--effort", "xhigh"], instructions: "" },
+});
+
+nativeTest("native Antigravity read and approved write persist and deliver one grouped report", async () => {
+  const f = await setup();
+  const readRoot = path.join(root, "read");
+  const writeRoot = path.join(root, "write");
+  fs.mkdirSync(readRoot); fs.mkdirSync(writeRoot);
+  const token = "SYNTHETIC-fixture-lilac-29342";
+  fs.writeFileSync(path.join(readRoot, "note.txt"), token + "\n");
+  fs.writeFileSync(path.join(writeRoot, "note.txt"), "original\n");
+  const profile = agyFixture(readRoot, f.member, "read", "reader").externalHarness!;
+  const settingsPath = path.join(root, ".pi", "agent", "pi-extended-teams", "settings.json");
+  fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+  fs.writeFileSync(settingsPath, JSON.stringify({
+    favoriteModels: { "read-analyze": { harness: profile.name }, "write-system": { harness: profile.name } },
+    externalHarnesses: { [profile.name]: { kind: profile.kind, args: profile.args } },
+  }));
+  const load = settings.loadSettings;
+  const resolve = externalProfiles.resolveExternalHarness;
+  vi.spyOn(settings, "loadSettings").mockImplementation(opts => load({ ...opts, homeDir: root }));
+  vi.spyOn(externalProfiles, "resolveExternalHarness").mockImplementation((name, opts) =>
+    resolve(name, { ...opts, homeDir: root, env: { PATH: path.dirname(profile.command) } }));
+  vi.stubEnv("HERDR_ENV", "");
+  vi.stubEnv("PI_TEAMS_AGY_APPROVALS", "1");
+  vi.stubEnv("PI_TEAMS_AGY_SLOTS", JSON.stringify(Object.fromEntries(["read-analyze", "write-system"].map(slot => [slot, { model: "gemini-4-neon", effort: "xhigh" }]))));
+  const owned: Array<{ team: string; member: Member; run: Promise<void> }> = [];
+  const confirm = vi.fn(async (title: string, payload: string, options: { signal: AbortSignal }) => {
+    const target = JSON.parse(payload);
+    const writer = owned.find(entry => entry.member.name === "writer")?.member;
+    return title === "pi-extended-teams:agy-approval:v1" && !options.signal.aborted && writer && target.runId === writer.lifecycleRunId &&
+      target.name === "writer" && target.file === path.join(writeRoot, "note.txt") ? "allow-once" : undefined;
+  });
+  const ctx = { cwd: root, model: { provider: "pi-fixture", id: "unchanged" }, sessionManager: { getSessionId: () => "native-fixture" }, mode: "rpc", hasUI: true, ui: { input: confirm } };
+  const callbacks = new Map<string, { execute(...params: any[]): Promise<any> }>();
+  const team = "session-native-fixture";
+  const nativePiChild = vi.fn(async () => { throw Error("The selected agy slot started a Pi child."); });
+  registerTeamTools({ registerTool: (tool: { name: string; execute(...params: any[]): Promise<any> }) => callbacks.set(tool.name, tool), on: () => {} }, {
+    ...f.options, terminal: null, getTeamName: () => team, getSessionCtx: () => ctx, adoptTeamAsLead: () => {},
+    readAgentOptions: () => f.options, startWriteAgent: async () => { throw Error("Unexpected terminal backend."); },
+    runReadAgentInProcess: nativePiChild, buildRoster: async () => ({}), agentName: "team-lead",
+    runExternalAgent: (name, member, prompt, context, opts) => {
+      const run = runExternalAgent(name, member, prompt, context, opts);
+      owned.push({ team: name, member, run });
+      return run;
+    },
+  });
+  try {
+    const spawn = await callbacks.get("spawn_swarm_agents")!.execute("native-group", { completion_group: { delivery: "all-settled" }, agents: [
+      { name: "reader", cwd: readRoot, prompt: "Read note.txt using the native read tool, then report its exact first line. Do not edit or access any other file.", model_slot: "read-analyze" },
+      { name: "writer", cwd: writeRoot, prompt: "Use the native edit tool to replace note.txt's first line with APPROVED-FIXTURE. If approved, report what changed. Do nothing else.", model_slot: "write-system" },
+    ] }, new AbortController().signal, undefined, ctx);
+    expect(spawn.details.spawned).toHaveLength(2);
+    expect(owned).toHaveLength(2);
+    const group = new CompletionGroup(team, spawn.details.completionGroup.groupId);
+    await Promise.all(owned.map(entry => entry.run));
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(fs.readFileSync(path.join(readRoot, "note.txt"), "utf8").trim()).toBe(token);
+    expect(fs.readFileSync(path.join(writeRoot, "note.txt"), "utf8").trim()).toBe("APPROVED-FIXTURE");
+    const saved = await reports.listStoredTeamReportEvents(team);
+    expect(saved).toHaveLength(2);
+    expect(saved.find(report => report.agentName === "reader")?.report).toContain(token);
+    expect(saved.map(report => report.result?.outcome)).toEqual(["succeeded", "succeeded"]);
+    expect(group.read().members.map(member => member.status)).toEqual(["reported", "reported"]);
+    const inbox = await messaging.readInbox(team, "team-lead", false, false);
+    expect(inbox.filter(message => message.metadata?.completionGroup?.groupId === group.groupId)).toHaveLength(1);
+    expect(f.options.emitAgentReport).not.toHaveBeenCalled();
+    expect(nativePiChild).not.toHaveBeenCalled();
+    expect(f.options.runNativeAgent).not.toHaveBeenCalled();
+    expect(ctx.model).toEqual({ provider: "pi-fixture", id: "unchanged" });
+    expect(f.states.size).toBe(0);
+  } finally {
+    for (const entry of owned) if (f.states.has(`${entry.team}:${entry.member.name}`)) await f.lifecycle.shutdownTeammate(entry.team, entry.member);
+  }
+}, 90_000);
+
+nativeTest.each(["cancellation", "denial"] as const)("native Antigravity %s never writes or publishes success", async decision => {
+  const f = await setup();
+  const writer = agyFixture(root, f.member, "write", f.member.name);
+  await teams.updateMember("test", writer.name, writer);
+  const note = path.join(root, "note.txt");
+  fs.writeFileSync(note, "synthetic fixture\n");
+  let requested!: (signal: AbortSignal) => void;
+  let lateAnswer!: (approved: boolean) => void;
+  const waiting = new Promise<AbortSignal>(resolve => { requested = resolve; });
+  const answer = new Promise<boolean>(resolve => { lateAnswer = resolve; });
+  const ctx = { hasUI: true, ui: { confirm: (_title: string, _text: string, options: { signal: AbortSignal }) => { requested(options.signal); return answer; } } };
+  const running = runExternalAgent("test", writer, "Use the native file edit tool to append CANCEL-FIXTURE to note.txt. Wait for native approval. Do not read or edit anything else.", ctx, f.options);
+  try {
+    const signal = await Promise.race([waiting, running.then(() => { throw Error("The run ended without asking for permission."); })]);
+    expect(signal.aborted).toBe(false);
+    if (decision === "cancellation") {
+      expect((await f.lifecycle.shutdownTeammate("test", writer)).finalized).toBe(true);
+      lateAnswer(true);
+    } else lateAnswer(false);
+    await running;
+    expect(signal.aborted).toBe(true);
+    expect(fs.readFileSync(note, "utf8")).toBe("synthetic fixture\n");
+    const observed = await reports.listStoredTeamReportEvents("test");
+    if (decision === "cancellation") {
+      expect(observed).toEqual([]);
+      expect(f.options.emitAgentReport).not.toHaveBeenCalled();
+    } else {
+      expect(observed.map(report => report.result?.outcome)).toEqual(["blocked"]);
+      expect(f.options.emitAgentReport).toHaveBeenCalledOnce();
+    }
+  } finally {
+    lateAnswer(false);
+    if (f.states.has("test:reader")) await f.lifecycle.shutdownTeammate("test", writer);
+    await running;
+  }
+}, 90_000);
 
 describe("external agent ownership and reports", () => {
   it("notifies the user and transfers the same run and claims to the lower tier only after external stop", async () => {
@@ -197,7 +321,7 @@ describe("external agent ownership and reports", () => {
     expect(f.member).toMatchObject({ role: "write", modelSlot: "write-system" });
     expect(f.options.notifyFallback).toHaveBeenCalledWith(expect.stringMatching(/write-critical.*write-system/));
     expect(createAgentSession.mock.calls[0][0]).toMatchObject({ model: { provider: "openai", id: "test-model" }, thinkingLevel: "high" });
-    expect(session.prompt).toHaveBeenCalledWith(expect.stringContaining("Inspect source"), { source: "extension" });
+    expect(session.prompt).toHaveBeenCalledWith(expect.stringContaining("Inspect source"), expect.objectContaining({ source: "extension" }));
     const [report] = await reports.listStoredTeamReportEvents("test");
     expect(report.report).toContain("Native fallback completed");
     expect(f.options.emitAgentReport).toHaveBeenCalledOnce();

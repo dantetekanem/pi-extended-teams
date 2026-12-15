@@ -11,9 +11,17 @@ import type { RunningReadAgent } from "../runtime/types";
 import { runReadAgentInProcess, type RunReadAgentOptions } from "./read-agent";
 import { closeReadAgentMessageDelivery } from "./read-agent-session-lifecycle";
 import { createExternalHarnessRun, ExternalCapacityError, type ExternalHarnessResult } from "./external-harness";
+import { agyBinding, createAgyRun } from "./agy-acp";
+
+type DialogOptions = { timeout: number; signal: AbortSignal };
+type ApprovalUI = { mode?: string; hasUI?: boolean; ui?: {
+  confirm?: (title: string, message: string, options: DialogOptions) => Promise<boolean>;
+  input?: (title: string, placeholder: string, options: DialogOptions) => Promise<string | undefined>;
+} };
 
 interface ExternalAgentOptions extends RunReadAgentOptions {
   createExternalRun?: typeof createExternalHarnessRun;
+  createNativeAgyRun?: typeof createAgyRun;
   runNativeAgent?: typeof runReadAgentInProcess;
   notifyFallback(content: string): void;
 }
@@ -30,6 +38,9 @@ export async function runExternalAgent(
   const runId = member.lifecycleRunId;
   if (!profile || !runId || !options.shutdownTeammate) throw new Error("External agent requires an admitted profile, run identity and lifecycle owner.");
   const key = options.readAgentKey(teamName, member.name);
+  const agy = profile.kind === "agy";
+  const nativeBinding = agy ? agyBinding(profile.args) : null;
+  const approval = ctx as ApprovalUI | undefined;
   let resolveFinished!: () => void;
   const state: RunningReadAgent = {
     runId,
@@ -42,7 +53,8 @@ export async function runExternalAgent(
     status: "starting",
     recentEvents: [],
     lastActivityAt: Date.now(),
-    latestProgress: `Starting ${profile.kind} in Herdr`,
+    latestProgress: agy ? "Starting native Antigravity" : `Starting ${profile.kind} in Herdr`,
+    ...(nativeBinding ? { model: `antigravity/${nativeBinding.model}`, thinking: nativeBinding.effort } : {}),
     acceptingMessages: true,
     teardownState: "active",
     finished: new Promise<void>(resolve => { resolveFinished = resolve; }),
@@ -51,10 +63,27 @@ export async function runExternalAgent(
   };
   state.resolveFinished = resolveFinished;
   const isCurrent = () => options.isCurrentReadAgentRun(key, state);
-  const control = (options.createExternalRun ?? createExternalHarnessRun)({
+  const assignment = `Assignment role: ${member.role === "read" ? "read-only (do not edit project files)" : "edit-allowed within the assignment"}.\n\n${prompt}`;
+  const control = agy ? (options.createNativeAgyRun ?? createAgyRun)({
+    profile, cwd: member.cwd, role: member.role === "write" ? "write" : "read",
+    prompt: `Return your final report as text. Do not use the shell, browser, other agents, or MCP. Do not change protected files.\n${profile.instructions}\n\n${assignment}`,
+    confirm: approval?.hasUI ? async (files, signal) => {
+      const title = `Antigravity: allow ${member.name} to edit once?`;
+      const file = files.length === 1 ? path.resolve(member.cwd, files[0]) : "";
+      if (!file || file.trim() !== file || /[^\S ]| {2,}/u.test(file)) return false;
+      const dialog = { timeout: 60_000, signal };
+      if (approval.mode === "rpc" && process.env.PI_TEAMS_AGY_APPROVALS === "1") {
+        const payload = JSON.stringify({ name: member.name, runId, file });
+        return await approval.ui?.input?.("pi-extended-teams:agy-approval:v1", payload, dialog) === "allow-once";
+      }
+      // Generic RPC confirmations may truncate the text. Never ask with an incomplete target.
+      if (`${title} — ${file}`.length > 240) return false;
+      return await approval.ui?.confirm?.(title, file, dialog) === true;
+    } : undefined,
+  }) : (options.createExternalRun ?? createExternalHarnessRun)({
     profile,
     cwd: member.cwd,
-    prompt: `Assignment role: ${member.role === "read" ? "read-only (do not edit project files)" : "edit-allowed within the assignment"}.\n\n${prompt}`,
+    prompt: assignment,
     runId,
     agentName: `pet-${crypto.createHash("sha256").update(`${teamName}:${member.name}:${runId}`).digest("hex").slice(0, 24)}`,
     onPane: async paneId => {
@@ -73,7 +102,7 @@ export async function runExternalAgent(
     }),
   };
   state.externalControl = externalControl;
-  state.moveToHerdr = control.focus;
+  if (!agy) state.moveToHerdr = control.focus;
   options.runningReadAgents.set(key, state);
   options.ensureReadAgentStatusTicker();
   options.renderReadAgentStatus();
@@ -111,6 +140,8 @@ export async function runExternalAgent(
         requestedBy: member.requestedBy,
         modelSlot: member.modelSlot,
         source: "external-harness",
+        ...(agy && member.completionGroup ? { completionGroup: member.completionGroup } : {}),
+        ...(nativeBinding ? { model: `antigravity/${nativeBinding.model}`, thinking: nativeBinding.effort } : {}),
         metadata: {
           harness: profile.name,
           parentLifecycleRunId: member.parentLifecycleRunId,
@@ -136,6 +167,8 @@ export async function runExternalAgent(
       source: "report-event",
       reportSource: "external-harness",
     });
+    // The existing lifecycle finalizer records this exact report in its group and owns the wake.
+    if (agy && member.completionGroup) return;
     const attributed = `External harness report ${JSON.stringify({ name: member.name, runId, harness: profile.name, outcome: external.outcome })}\n\n${event.report}`;
     const parent = member.parentAgentName;
     const parentRun = member.parentLifecycleRunId;
@@ -172,7 +205,7 @@ export async function runExternalAgent(
     await control.start();
     if (state.stopRequested || !isCurrent()) return;
     state.status = "working";
-    state.latestProgress = `${profile.kind} in Herdr; awaiting explicit report`;
+    state.latestProgress = agy ? "Native Antigravity is working" : `${profile.kind} in Herdr; awaiting explicit report`;
     await runtime.writeRuntimeStatus(teamName, member.name, runId, { ready: true, currentAction: "working", lastHeartbeatAt: Date.now() });
     state.heartbeatTimer = setInterval(() => {
       if (!state.stopRequested && isCurrent()) void runtime.writeRuntimeStatus(teamName, member.name, runId, { lastHeartbeatAt: Date.now() }).catch(() => {});
@@ -187,7 +220,7 @@ export async function runExternalAgent(
     state.activeOperationSettlementPromise = publishing.catch(() => {});
     await publishing;
   } catch (error) {
-    if (error instanceof ExternalCapacityError && profile.nativeFallback && !state.stopRequested && isCurrent()) {
+    if (!agy && error instanceof ExternalCapacityError && profile.nativeFallback && !state.stopRequested && isCurrent()) {
       try {
         await closeReadAgentMessageDelivery(state).rawDeliverySettlement;
         await externalControl.stop();

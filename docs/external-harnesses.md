@@ -1,6 +1,6 @@
 # Optional external harnesses
 
-External harness profiles are an opt-in way to spawn an agent in a Herdr sibling pane. Bind a profile to a tier in global settings; spawn calls select only the tier. Unbound tiers keep using native Pi. The favorite-model picker shows harness bindings but does not create profiles. There is no non-Herdr fallback.
+External harness profiles are opt-in. Bind a profile to a tier in global settings; spawn calls select only the tier. Unbound tiers keep using native Pi. The favorite-model picker shows harness bindings but does not create profiles. Claude, OpenCode, Amp, and Codex use Herdr. Native Antigravity uses its own ACP process on macOS without Herdr.
 
 ## Check your CLI before configuring it
 
@@ -31,7 +31,7 @@ Edit `~/.pi/agent/pi-extended-teams/settings.json` only after you have permissio
 }
 ```
 
-The supported kinds are `claude`, `opencode`, `amp`, and `codex`. The profile name is the value of the tier's global `harness` setting. `kind` is required; `args` defaults to `[]` and `instructions` to `""`. Arguments are passed as individual argv entries, not shell text. `instructions` is an assignment instruction, not a permissions mechanism. A read-only assignment relies on the agent's cooperation and the external harness's permissions. Pi does not restrict the external harness's tools or filesystem access.
+The supported Herdr kinds are `claude`, `opencode`, `amp`, and `codex`. Antigravity (`agy`) has a separate native path below. The profile name is the value of the tier's global `harness` setting. `kind` is required; `args` defaults to `[]` and `instructions` to `""`. Arguments are passed as individual argv entries, not shell text. `instructions` is an assignment instruction, not a permissions mechanism. A read-only assignment relies on the agent's cooperation and the external harness's permissions. Pi does not restrict the external harness's tools or filesystem access.
 
 Your CLI's existing configuration remains in control when an option is omitted. There is no silent translation from Pi model or thinking tiers to external model or effort settings. For Claude Code 2.1.311, local help documented `--model`, `--effort` (`low`, `medium`, `high`, `xhigh`, `max`), `--permission-mode`, and `--settings`; check your installed version before using them. If you need custom settings JSON or permissions, consult its current help and pass only the native flags you choose. The extension does not add permission-bypass flags automatically. No argument contract for OpenCode, Amp, or Codex was verified in that development environment.
 
@@ -48,6 +48,26 @@ Set `harness` on that tier in the same global settings file, using an existing p
 Merge this entry with your other tiers. Its profile controls the model and effort. The optional quota/capacity fallback uses the immediately lower tier, not native values on this harness-bound tier. Spawning this tier now selects the profile automatically, including in swarms. Tool calls cannot override the binding: `harness` arguments are rejected. Project-local settings cannot override it. A missing profile, unavailable CLI, or non-Herdr session fails rather than switching to Pi.
 
 The picker shows the harness and its arguments, with the full selection below the columns. Its thinking column is harness-managed. Edit the profile JSON to change CLI options. Selecting a scoped Pi model, using `set`, or clearing the tier removes its harness binding. Editing another tier preserves it.
+
+## Native Antigravity slots on macOS
+
+Use a current, signed-in `agy` (checked with 1.5.31). Select the exact model and effort with `agy models`; Teams will not substitute another binding when the native account or CLI refuses it. For example, select Neon XHigh for both High slots by binding them explicitly:
+
+```json
+{
+  "favoriteModels": {
+    "read-analyze": { "harness": "neon" },
+    "write-system": { "harness": "neon" }
+  },
+  "externalHarnesses": {
+    "neon": { "kind": "agy", "args": ["--model", "gemini-4-neon", "--effort", "xhigh"] }
+  }
+}
+```
+
+This does not switch the Pi lead, change any other favorite, or need an API key. `spawn_agent` and `spawn_swarm_agents` use the same slots; native Antigravity members support immediate and all-settled completion groups. As with other external slots, native Pi checks, repair, checkpoints, nested helpers, and workflow-owned report suppression are not accepted. Pi transcript context lending, steering, and terminal pane focus are not available on this route.
+
+Teams verifies native review mode, model, and effort before sending the assignment. It uses Antigravity’s native permissions and a separate macOS process sandbox. The read role cannot write workspace files. The write role has workspace-scoped writes; a native edit request that reaches Pi can receive only an explicit Allow once for in-workspace files. Protected directories, other approval types, and unavailable/closed approval dialogs are denied. Shell execution and additional client capabilities are not supplied. Stop cancels the native turn, withdraws any pending approval and verifies process exit before releasing ownership. No permission bypass or model fallback is supported on `agy` profiles.
 
 ## Fall back to native Pi on quota or capacity failure
 
@@ -94,4 +114,4 @@ The assignment tells the harness where to write private temporary report and com
 
 ## Limits
 
-A missing or malformed global profile, or an unavailable executable, rejects the spawn before creating a pane. Project-local settings do not define these profiles. External completion requires a valid run report; an idle or finished Herdr pane alone is not a successful agent report. Assigned native checks, automatic repair, checkpoints, grouping, and external nested delegation are not supported in the initial external path and are rejected rather than ignored.
+A missing or malformed global profile, or an unavailable executable, rejects the spawn before starting an agent. Project-local settings do not define these profiles. Herdr completion requires a valid run report; an idle or finished pane alone is not a successful agent report. Assigned native checks, automatic repair, checkpoints, grouping, and external nested delegation are not supported on the Herdr path and are rejected rather than ignored.

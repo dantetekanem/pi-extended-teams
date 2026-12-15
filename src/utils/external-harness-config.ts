@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { agyBinding } from "./agy-profile";
 import {
   FAVORITE_MODEL_SLOTS,
   globalSettingsPath,
@@ -15,7 +16,7 @@ import {
 
 export interface ExternalHarnessProfile {
   name: string;
-  kind: "claude" | "opencode" | "amp" | "codex";
+  kind: "claude" | "opencode" | "amp" | "codex" | "agy";
   command: string;
   args: string[];
   instructions: string;
@@ -26,7 +27,7 @@ export interface ExternalHarnessProfile {
   };
 }
 
-const KINDS = new Set<ExternalHarnessProfile["kind"]>(["claude", "opencode", "amp", "codex"]);
+const KINDS = new Set<ExternalHarnessProfile["kind"]>(["claude", "opencode", "amp", "codex", "agy"]);
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -68,6 +69,11 @@ export function resolveExternalHarness(
 
   const kind = profile.kind as ExternalHarnessProfile["kind"];
   const args = (profile.args as string[] | undefined) ?? [];
+  if (kind === "agy") {
+    agyBinding(args);
+    if (profile.nativeFallback === true) throw new Error("Native Antigravity profiles do not support fallback.");
+    if (process.platform !== "darwin") throw new Error("Native Antigravity profiles require the macOS process sandbox.");
+  }
   let nativeFallback: ExternalHarnessProfile["nativeFallback"];
   if (profile.nativeFallback) {
     if (kind !== "claude" || args.some(arg => /^--(?:settings|bare)(?:=|$)/.test(arg))) {
@@ -89,7 +95,8 @@ export function resolveExternalHarness(
     nativeFallback = { modelSlot: level.slot, model: level.model, thinking: level.thinking };
   }
   const env = options.env ?? process.env;
-  const command = (env.PATH ?? "").split(path.delimiter)
+  const places = (env.PATH ?? "").split(path.delimiter);
+  const command = (kind === "agy" ? [...places.filter(path.isAbsolute), path.join(options.homeDir ?? os.homedir(), ".local", "bin")] : places)
     .filter(Boolean)
     .map((directory) => path.resolve(directory, kind))
     .find((candidate) => {

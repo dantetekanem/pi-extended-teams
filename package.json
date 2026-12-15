@@ -74,6 +74,7 @@
     "extensions": [
       "extensions/index.ts"
     ],
+    "externalHarnesses": ["agy-acp-v1"],
     "skills": [
       "skills"
     ]

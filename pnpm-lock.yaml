@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@earendil-works/chord':
-        specifier: 1.6.1
-        version: 1.6.1(esbuild@0.28.2)(ws@8.21.0)
+        specifier: 1.10.0
+        version: 1.10.0(esbuild@0.28.2)(ws@8.21.0)
       '@earendil-works/pi-durable':
         specifier: 1.6.1
         version: 1.6.1(@smithy/signature-v4@5.7.5)(esbuild@0.28.2)(google-auth-library@10.7.0(supports-color@7.2.0))(supports-color@7.2.0)(undici@7.27.2)(ws@8.21.0)(zod@4.4.3)
@@ -258,6 +258,21 @@ packages:
     resolution: {integrity: sha512-IchNf6dN4tHoMFIn/7OE8LWZ19Y6q/67Bmf6vnGREv8RSbBVb9LPJxEcnwrcwX6ixSvaiGoomAUvu4YSxXrVgw==}
     engines: {node: '>=12'}
 
+  '@earendil-works/chord@1.10.0':
+    resolution: {integrity: sha512-RSRSoswPhKkkSTTjQ7l7P0HfG+SDwbvLxWUmvZDu27AAhO4uHt1aZWxgXNSdhPMtuK5zKTMscU/vi/MEw7nWfg==}
+    engines: {node: '>=22.19.0'}
+    peerDependencies:
+      esbuild: ^0.28.2
+      react: ^19.3.0
+      ws: ^8.21.0
+    peerDependenciesMeta:
+      esbuild:
+        optional: true
+      react:
+        optional: true
+      ws:
+        optional: true
+
   '@earendil-works/chord@1.6.1':
     resolution: {integrity: sha512-uoMFLrKMAOnfHhGdOuJgKyYsfn160djhs+sYJbW5zQ0qgVbkFQXaUEs8YdFcaTpYsASoL5AvIGvRVC2TUD7gXw==}
     engines: {node: '>=22.19.0'}
@@ -286,8 +301,16 @@ packages:
     resolution: {integrity: sha512-hhKQg7FDsp25+pvIodqYZEEYTqKA/lBvHYJqHwwqb/zIc0hHq45HK6hQ7BnMHIyjsI7ev9P8qLCQlwxiFblm8A==}
     engines: {node: '>=22.19.0'}
 
+  '@earendil-works/pi-schema@1.10.0':
+    resolution: {integrity: sha512-G3moKAoiX9rrv6OXdT4JFyOuzJB7rqbqWE2iYFS+gu0brg+vttdL3iitEoTqztcmPBVMHwtmCSt0fDE1f7WCBQ==}
+    engines: {node: '>=22.19.0'}
+
   '@earendil-works/pi-schema@1.6.1':
     resolution: {integrity: sha512-Q/6W4IiDdIQUochCuvXFpglTByNTFTuMYvMqXjcRiOnxOl/3mQYLAZpZTpBSRWiS4WgeV7NyH/8dQp6ipYZeNg==}
+    engines: {node: '>=22.19.0'}
+
+  '@earendil-works/pi-telemetry@1.10.0':
+    resolution: {integrity: sha512-70R8gy/oSRns1e58w1JJQiQjOtWcUdd7+uw5JJmtwRXkPZRsQGsJsmrZVs2qzlzadUKv8eNS9H7E4odUTXIqHw==}
     engines: {node: '>=22.19.0'}
 
   '@earendil-works/pi-telemetry@1.6.1':
@@ -2179,6 +2202,14 @@ snapshots:
     dependencies:
       '@jridgewell/trace-mapping': 0.3.9
 
+  '@earendil-works/chord@1.10.0(esbuild@0.28.2)(ws@8.21.0)':
+    dependencies:
+      '@earendil-works/pi-schema': 1.10.0
+      '@earendil-works/pi-telemetry': 1.10.0
+    optionalDependencies:
+      esbuild: 0.28.2
+      ws: 8.21.0
+
   '@earendil-works/chord@1.6.1(esbuild@0.28.2)(ws@8.21.0)':
     dependencies:
       '@earendil-works/pi-schema': 1.6.1
@@ -2241,7 +2272,11 @@ snapshots:
       - ws
       - zod
 
+  '@earendil-works/pi-schema@1.10.0': {}
+
   '@earendil-works/pi-schema@1.6.1': {}
+
+  '@earendil-works/pi-telemetry@1.10.0': {}
 
   '@earendil-works/pi-telemetry@1.6.1': {}
 

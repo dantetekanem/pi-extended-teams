@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { formatPresetLabel, memberPresetFields } from "../src/utils/member-preset";
 import { type ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { findLeadTeamForSession, getPiSessionId, registerLeadSession, resolveSkillFile } from "./internal/session-files.js";
 import { buildReadAgentIdleNudgeMessage, describeReadAgentStatus, shouldNudgeReadAgentIdle, type ReadAgentStatusDescription } from "./ui/read-agent-status.js";
@@ -316,6 +317,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
       status: status.currentAction === "thinking" ? "thinking" : status.currentAction === "starting" ? "starting" : "working",
       recentEvents: [], lastActivityAt: status.lastHeartbeatAt || member.joinedAt, role: memberActivityRole(member),
       model: member.model, thinking: member.thinking, modelSlot: canonicalPersistedModelSlot(member.modelSlot),
+      ...memberPresetFields(member),
       latestProgress: status.latestProgress,
     };
   }
@@ -344,6 +346,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
     model: string | undefined,
     thinking: string | undefined,
     modelSlot: string | undefined,
+    preset: string | undefined,
     elapsed: string,
     contextUsage: string,
     latestProgress: string | undefined,
@@ -359,7 +362,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
     const identity = modelAndThinking ? `(${name}) ${modelAndThinking}` : `(${name})`;
     const helperSuffix = activeReadHelperCount > 0 ? `+${activeReadHelperCount}` : undefined;
     const progress = latestProgress ? formatAnimatedProgress(latestProgress, now) : undefined;
-    return [identity, helperSuffix, modelSlot, elapsed, contextUsage, progress].filter(Boolean).join(" · ");
+    return [identity, helperSuffix, modelSlot, preset, elapsed, contextUsage, progress].filter(Boolean).join(" · ");
   }
 
   function refreshInProcessAgentUsage(agent: RunningReadAgent, now: number): void {
@@ -800,7 +803,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
       const detail = [modelLabel, slotLabel, elapsed, contextUsage, status.detail].filter(Boolean).join(" · ");
       countStatus(status.label);
       entries.push({ name: agent.name, role: "write", status: status.label, detail, animateProgress: !agent.externalControl });
-      footerStatuses.push(formatAgentProgressStatus(agent.name, agent.model, agent.thinking, agent.modelSlot, elapsed, contextUsage, agent.latestProgress, now, activeReadHelperCounts.get(agent.name), !!agent.externalControl));
+      footerStatuses.push(formatAgentProgressStatus(agent.name, agent.model, agent.thinking, agent.modelSlot, formatPresetLabel(agent), elapsed, contextUsage, agent.latestProgress, now, activeReadHelperCounts.get(agent.name), !!agent.externalControl));
     }
 
     for (const { member, runtimeStatus } of runtimeOnlyWriteMembers.sort((a, b) => a.member.name.localeCompare(b.member.name))) {
@@ -816,7 +819,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
       const status = runtimeOnlyStatusLabel(runtimeStatus, now);
       countStatus(status);
       entries.push({ name: member.name, role: "write", status, detail });
-      footerStatuses.push(formatAgentProgressStatus(member.name, member.model, member.thinking, modelSlot, elapsed, contextUsage, runtimeStatus.latestProgress, now, activeReadHelperCounts.get(member.name)));
+      footerStatuses.push(formatAgentProgressStatus(member.name, member.model, member.thinking, modelSlot, formatPresetLabel(member), elapsed, contextUsage, runtimeStatus.latestProgress, now, activeReadHelperCounts.get(member.name)));
     }
 
     for (const member of activeWriteMembers.sort((a, b) => a.name.localeCompare(b.name))) {
@@ -840,7 +843,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
       const modelSlot = canonicalPersistedModelSlot(member.modelSlot);
       countStatus("bg");
       entries.push({ name: member.name, role: "write", status: "bg", detail });
-      footerStatuses.push(formatAgentProgressStatus(member.name, member.model, member.thinking, modelSlot, elapsed, contextUsage, runtimeStatus?.latestProgress, now, activeReadHelperCounts.get(member.name)));
+      footerStatuses.push(formatAgentProgressStatus(member.name, member.model, member.thinking, modelSlot, formatPresetLabel(member), elapsed, contextUsage, runtimeStatus?.latestProgress, now, activeReadHelperCounts.get(member.name)));
     }
 
     for (const { member, runtimeStatus } of runtimeOnlyReadMembers.sort((a, b) => a.member.name.localeCompare(b.member.name))) {
@@ -855,7 +858,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
       const status = runtimeOnlyStatusLabel(runtimeStatus, now);
       countStatus(status);
       entries.push({ name: member.name, role: "read", status, detail });
-      footerStatuses.push(formatAgentProgressStatus(member.name, member.model, member.thinking, modelSlot, elapsed, contextUsage, runtimeStatus.latestProgress, now));
+      footerStatuses.push(formatAgentProgressStatus(member.name, member.model, member.thinking, modelSlot, formatPresetLabel(member), elapsed, contextUsage, runtimeStatus.latestProgress, now));
     }
 
     for (const agent of readAgents) {
@@ -870,7 +873,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
       const detail = [modelLabel, slotLabel, elapsed, contextUsage, status.detail].filter(Boolean).join(" · ");
       countStatus(status.label);
       entries.push({ name: agent.name, role: "read", status: status.label, detail, animateProgress: !agent.externalControl });
-      footerStatuses.push(formatAgentProgressStatus(agent.name, agent.model, agent.thinking, agent.modelSlot, elapsed, contextUsage, agent.latestProgress, now, 0, !!agent.externalControl));
+      footerStatuses.push(formatAgentProgressStatus(agent.name, agent.model, agent.thinking, agent.modelSlot, formatPresetLabel(agent), elapsed, contextUsage, agent.latestProgress, now, 0, !!agent.externalControl));
     }
 
     for (const { member, runtimeStatus } of unobservedMembers) {

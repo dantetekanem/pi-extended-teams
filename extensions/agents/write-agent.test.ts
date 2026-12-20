@@ -63,6 +63,11 @@ vi.mock("../../src/utils/settings", () => ({
   })),
   requireFavoriteModelLevel: vi.fn(() => mocks.favoriteLevel),
   requireConfiguredFavoriteModel: vi.fn(() => mocks.configuredFavorite),
+  resolvePreset: vi.fn((settings: Record<string, unknown>, preset: string) => ({
+    preset,
+    presetSource: settings.presetMode === "auto" ? "auto" : "manual",
+    favoriteModels: { "writing-hard": { model: `${preset}/writer`, thinking: "xhigh" } },
+  })),
   normalizeFavoriteModelSlot: vi.fn((slot: string) => slot === "write-patch" ? slot : null),
   roleForFavoriteModelSlot: vi.fn((slot: string) => slot.startsWith("read-") ? "read" : "write"),
 }));
@@ -108,6 +113,7 @@ vi.mock("../../src/utils/lifecycle-tombstone", () => ({
 }));
 
 import { createWriteAgentRuntime } from "./write-agent";
+import * as settingsModule from "../../src/utils/settings";
 
 function writer(): Member {
   return {
@@ -179,6 +185,43 @@ describe("legacy tmux writer resource plan", () => {
     expect(mocks.buildCommand).toHaveBeenCalledWith(
       "pi", "current/model", "high", [], true, "self.ts", "/private/team/writer/writer-run",
     );
+  });
+
+  it("validates a preset writer against its admitted preset and launches the resolved override", async () => {
+    mocks.configuredFavorite = { slot: "writing-hard", config: { model: "quality/writer", thinking: "xhigh" } };
+    const terminal = { spawn: vi.fn(() => "%writer") };
+    const runtime = createWriteAgentRuntime({
+      terminal,
+      createResourcePlan: async () => ({
+        selectionMode: "explicit", extensionPaths: [], selfExtensionPath: "self.ts", extensions: [],
+        diagnostics: [], skills: "all", trust: { cwd: "/trusted/project", projectTrusted: true },
+      }),
+    });
+    const preset = { preset: "quality", presetSource: "auto", initialPreset: "balanced", escalationReason: "security" };
+    const member = { ...writer(), model: "quality/writer", ...preset };
+
+    await expect(runtime.startWriteAgent("team", member, "implement the task")).resolves.toBe("%writer");
+    expect(settingsModule.resolvePreset).toHaveBeenCalledWith(expect.objectContaining({ presetMode: "auto" }), "quality");
+    expect(settingsModule.requireConfiguredFavoriteModel).toHaveBeenCalledWith(
+      expect.objectContaining({ favoriteModels: { "writing-hard": { model: "quality/writer", thinking: "xhigh" } } }),
+      "writing-hard",
+    );
+    expect(mocks.buildCommand).toHaveBeenCalledWith(
+      "pi", "quality/writer", "xhigh", [], true, "self.ts", "/private/team/writer/writer-run",
+    );
+    expect(mocks.writeTeamsDebugEvent.mock.calls.find(call => call[1] === "write-agent.spawn.prepare")?.[2]).toMatchObject(preset);
+  });
+
+  it("keeps legacy favorites for writers admitted without a preset", async () => {
+    const runtime = createWriteAgentRuntime({ terminal: { spawn: vi.fn(() => "%writer") }, createResourcePlan: async () => ({
+      selectionMode: "explicit", extensionPaths: [], selfExtensionPath: "self.ts", extensions: [],
+      diagnostics: [], skills: "all", trust: { cwd: "/trusted/project", projectTrusted: true },
+    }) });
+    await runtime.startWriteAgent("team", writer(), "implement the task");
+    expect(settingsModule.resolvePreset).not.toHaveBeenCalled();
+    const prepared = mocks.writeTeamsDebugEvent.mock.calls.find(call => call[1] === "write-agent.spawn.prepare")?.[2];
+    expect(prepared).toMatchObject({ agentName: "writer" });
+    expect(prepared).not.toHaveProperty("preset");
   });
 
   it("uses canonical write-* intent-tier wording for read-tier validation failures", async () => {

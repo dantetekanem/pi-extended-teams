@@ -466,6 +466,23 @@ describe("agent follow component", () => {
     }
   });
 
+  it("shows the admitted preset and its escalation in the live headline", () => {
+    const agent = makeAgent({ modelSlot: "write-patch" });
+    const component = createAgentFollowComponent({ terminal: { rows: 24 }, requestRender: vi.fn() }, vi.fn(), {
+      getAgents: () => [agent],
+    }, makeTheme());
+    try {
+      expect(stripAnsi(component.render(180).join("\n"))).not.toContain("balanced");
+      Object.assign(agent, { preset: "critical", presetSource: "auto", initialPreset: "balanced", escalationReason: "security" });
+      const escalated = stripAnsi(component.render(180).join("\n"));
+      expect(escalated).toContain("write-patch · balanced→critical · ");
+      Object.assign(agent, { preset: "economy", presetSource: "manual", initialPreset: undefined });
+      expect(stripAnsi(component.render(180).join("\n"))).toContain("write-patch · economy (pinned) · ");
+    } finally {
+      component.dispose();
+    }
+  });
+
   it("makes Herdr forward page keys while a regular-mode follow view is open", () => {
     vi.stubEnv("HERDR_ENV", "1");
     const terminal = { rows: 18, write: vi.fn() };

@@ -5,6 +5,7 @@ import * as runtime from "../../src/utils/runtime";
 import * as writeQueue from "../../src/utils/write-queue";
 import { loadSettings, normalizeFavoriteModelSlot, requireConfiguredFavoriteModel, roleForFavoriteModelSlot } from "../../src/utils/settings";
 import type { Member } from "../../src/utils/models";
+import { memberPresetFields, settingsForMemberPreset } from "../../src/utils/member-preset";
 import { isTeamsDebugEnabled, teamDebugLogPath, writeTeamsDebugEvent } from "../internal/debug";
 import { buildPiCommand, checkChildPiModelAvailability, getPiExtendedTeamsExtensionSource, getPiLaunchCommand } from "../internal/pi-command";
 import { cleanupPrivateAgentSessionDirectory, preparePrivateAgentSessionDirectory } from "../internal/agent-session-files";
@@ -59,7 +60,8 @@ function stopAndVerifySpawnedPane(terminal: any, paneId: string): string | null 
 }
 
 function assertWriterUsesConfiguredLevel(member: Member): void {
-  const settings = loadSettings({ projectDir: member.cwd });
+  // Validate against the admitted preset's favorites, not a re-read of the base tiers.
+  const settings = settingsForMemberPreset(member);
   const configured = requireConfiguredFavoriteModel(settings, member.modelSlot);
   const slot = configured?.slot ?? normalizeFavoriteModelSlot(member.modelSlot);
   if (!slot) throw new Error(`Unknown favorite model slot "${String(member.modelSlot)}".`);
@@ -187,6 +189,7 @@ export function createWriteAgentRuntime(options: WriteAgentRuntimeOptions) {
         model: requestedModel ?? null,
         launchModel: launchModel ?? null,
         thinking: member.thinking ?? null,
+        ...memberPresetFields(member),
         piBinary,
         extensionSource,
         resourcePlan: {

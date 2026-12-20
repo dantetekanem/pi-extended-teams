@@ -5,6 +5,7 @@ import { createFramePanelRowRenderer, framePanel, type FramePanelStyle } from ".
 import { extractTextParts, formatAnimatedProgress, formatContextUsage, formatElapsed, formatModelLabel, sanitizePlainTuiLine, sanitizeTuiLine, sanitizeTuiText } from "./renderers";
 import { resolveExtendedTeamsTheme, type ExtendedTeamsForegroundToken, type ExtendedTeamsTheme } from "./theme";
 import { createActivityColors } from "./activity-colors";
+import { formatPresetLabel } from "../../src/utils/member-preset";
 
 const REFRESH_INTERVAL_MS = 250;
 const MAX_NAVIGATION_AGENTS = 6;
@@ -407,6 +408,7 @@ export function createAgentFollowComponent(
       agent.model,
       agent.thinking,
       agent.modelSlot,
+      formatPresetLabel(agent),
       agent.startedAt,
       agent.tokensUsed,
       formatContextUsage(agent.contextUsage),
@@ -584,6 +586,7 @@ export function createAgentFollowComponent(
         agent.model,
         agent.thinking,
         agent.modelSlot,
+        formatPresetLabel(agent),
         agent.startedAt,
         agent.tokensUsed,
         formatContextUsage(agent.contextUsage),
@@ -606,6 +609,7 @@ export function createAgentFollowComponent(
       }
       const model = formatModelLabel(agent.model, agent.thinking).replace(" · ", "/");
       const slot = agent.modelSlot || "level inherited";
+      const preset = formatPresetLabel(agent);
       const elapsed = formatElapsed(renderNow - agent.startedAt);
       const activity = isStopping
         ? "stopping"
@@ -614,7 +618,7 @@ export function createAgentFollowComponent(
           : agent.latestProgress
             ? formatAnimatedProgress(agent.latestProgress, renderNow)
             : agent.status;
-      const headline = colors.metadata(`(${agent.name}) ${model} · ${slot} · ${elapsed} · ${formatContextUsage(agent.contextUsage)}`, agent.name)
+      const headline = colors.metadata(`(${agent.name}) ${model} · ${slot}${preset ? ` · ${preset}` : ""} · ${elapsed} · ${formatContextUsage(agent.contextUsage)}`, agent.name)
         + colors.color("text", " · ") + colors.color("message", activity);
       const logAction = expandLargeToolResults ? "l collapse logs" : "l expand logs";
       const messageAction = options.sendMessage ? " · m message" : "";

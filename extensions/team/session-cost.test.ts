@@ -84,6 +84,31 @@ describe("read-only session cost breakdown", () => {
     expect(breakdown(h.pi, "fork-b")?.usd).toBe(h.cost.total().usd);
   });
 
+  it("surfaces model, thinking and preset attribution from read and write telemetry", () => {
+    const h = harness();
+    const base = { schemaVersion: 1 as const, startedAt: 1, completedAt: 2, entries: [] };
+    h.cost.begin("root-a", "team", "reader").settle({ childSessionId: "reader-child", costUsd: 1, telemetry: {
+      ...base, agentName: "reader", role: "read", modelSlot: "read-review", model: "cheap/reviewer", thinking: "low",
+      preset: "economy", presetSource: "manual",
+    } }, "completed");
+    h.cost.begin("root-a", "team", "writer").settle({ childSessionId: "writer-child", costUsd: 2, telemetry: {
+      ...base, agentName: "writer", role: "write", modelSlot: "write-critical", model: "strong/writer", thinking: "xhigh",
+      preset: "critical", presetSource: "auto", initialPreset: "balanced", escalationReason: "security",
+    } }, "completed");
+    h.cost.begin("root-a", "team", "legacy").settle({ childSessionId: "legacy-child", costUsd: 3, telemetry: {
+      ...base, agentName: "legacy", role: "read", modelSlot: "read-review", preset: { private: true } as any,
+    } }, "completed");
+
+    const [reader, writer, legacy] = breakdown(h.pi)!.runs;
+    expect(reader).toMatchObject({ model: "cheap/reviewer", thinking: "low", preset: "economy", presetSource: "manual" });
+    expect(reader).not.toHaveProperty("initialPreset");
+    expect(writer).toMatchObject({
+      agentName: "writer", modelSlot: "write-critical", model: "strong/writer", thinking: "xhigh",
+      preset: "critical", presetSource: "auto", initialPreset: "balanced", escalationReason: "security",
+    });
+    for (const field of ["preset", "model", "thinking", "presetSource"]) expect(legacy).not.toHaveProperty(field);
+  });
+
   it("distinguishes pending, unknown, legacy, malformed and unpersisted evidence", () => {
     const h = harness();
     h.entries.push({ type: "compaction" });

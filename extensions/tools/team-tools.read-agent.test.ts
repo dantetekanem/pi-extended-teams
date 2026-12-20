@@ -601,6 +601,67 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
     if (root && fs.existsSync(root)) fs.rmSync(root, { recursive: true, force: true });
   });
 
+  function presetContext(manual = false) {
+    const tier = (thinking: string) => ({ model: "provider/alternate", thinking });
+    writeGlobalSettings({
+      presetMode: manual ? "manual" : "auto", defaultPreset: "balanced",
+      favoriteModels: { "read-review": { model: "provider/model", thinking: "medium" } },
+      presets: {
+        economy: { favoriteModels: { "read-review": tier("low") } },
+        balanced: { favoriteModels: { "read-review": tier("medium"), "read-critical": tier("high") } },
+        quality: { favoriteModels: { "read-review": tier("high") } },
+        critical: { favoriteModels: { "read-review": tier("xhigh") } },
+      },
+    });
+    const ctx = makeCtx();
+    ctx.modelRegistry.getAvailable.mockResolvedValue([{ provider: "provider", id: "model" },
+      { provider: "provider", id: "alternate", ...{ reasoning: true } }]);
+    return ctx;
+  }
+
+  it("routes swarm presets by assignment and keeps admitted decisions through queueing", async () => {
+    const ctx = presetContext();
+    writeProjectSettings({ readAgents: { maxConcurrent: 1, queueOverflow: true } });
+    const harness = registerTools();
+    const result = await harness.tools.get("spawn_swarm_agents")!.execute("presets", {
+      defaults: { model_slot: "read-review", preset: "economy" },
+      agents: [{ name: "first", prompt: "Inventory" }, { name: "second", prompt: "Audit", preset: "quality",
+        initial_preset: "balanced", escalation_reason: "architecture" }],
+    }, new AbortController().signal, undefined, ctx);
+    expect(result.details.spawned).toMatchObject([
+      { model: "provider/alternate", thinking: "low", preset: "economy", presetSource: "auto" },
+      { queued: true, thinking: "high", initialPreset: "balanced", preset: "quality", escalationReason: "architecture" },
+    ]);
+    expect(result.content[0].text).toContain("balanced → quality");
+    presetContext(true);
+    harness.completions.get("first")!();
+    await vi.waitFor(() => expect(harness.runReadAgentInProcess).toHaveBeenCalledTimes(2));
+    expect(harness.runReadAgentInProcess.mock.calls[1][1]).toMatchObject({ preset: "quality", thinking: "high" });
+  });
+
+  it.each([
+    [true, "read-review", "quality", "manual", "medium"],
+    [false, "read-review", undefined, "default", "medium"],
+    [false, "read-critical", "economy", "auto", "high"],
+  ] as const)("resolves preset pins, fallback and critical floor: %s %s %s", async (manual, model_slot, preset, presetSource, thinking) => {
+    const ctx = presetContext(manual);
+    const { tools } = registerTools();
+    const result = await tools.get("spawn_agent")!.execute("preset", { prompt: "Inspect", model_slot, preset }, new AbortController().signal, undefined, ctx);
+    expect(result.details).toMatchObject({ preset: "balanced", model: "provider/alternate", presetSource, thinking });
+  });
+
+  it("rejects unsupported preset thinking and invalid escalations before launch", async () => {
+    const ctx = presetContext();
+    const harness = registerTools();
+    const spawn = (args: object) => harness.tools.get("spawn_agent")!.execute("bad", {
+      prompt: "Inspect", model_slot: "read-review", ...args,
+    }, new AbortController().signal, undefined, ctx);
+    await expect(spawn({ preset: "critical" })).rejects.toThrow(/does not support thinking/);
+    await expect(spawn({ preset: "balanced", initial_preset: "quality", escalation_reason: "security" })).rejects.toThrow(/higher preset/);
+    await expect(spawn({ preset: "other" })).rejects.toThrow(/Invalid preset/);
+    expect(harness.runReadAgentInProcess).not.toHaveBeenCalled();
+  });
+
   it("registers the public spawn and status tools from team-tools", () => {
     const { tools } = registerTools();
 

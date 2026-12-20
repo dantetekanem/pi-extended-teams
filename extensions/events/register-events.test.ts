@@ -317,6 +317,19 @@ describe("extension teammate inbox wake", () => {
     const [handler] = handlers.get("before_agent_start") || [];
     const result = await handler({ systemPrompt: "base" });
 
+    vi.spyOn(os, "homedir").mockReturnValue(root);
+    const config = path.join(root, ".pi", "agent", "pi-extended-teams", "settings.json");
+    fs.mkdirSync(path.dirname(config), { recursive: true });
+    const presets = { balanced: {}, quality: {} };
+    fs.writeFileSync(config, JSON.stringify({ presets, presetMode: "auto" }));
+    const auto = await handler({ systemPrompt: "base" });
+    expect(auto.systemPrompt).toContain("defaults.preset");
+    expect(auto.systemPrompt).toContain("initial_preset and escalation_reason");
+    fs.writeFileSync(config, JSON.stringify({ presets, presetMode: "manual", defaultPreset: "quality" }));
+    const pinned = await handler({ systemPrompt: "base" });
+    expect(pinned.systemPrompt).toContain("pinned to quality");
+    expect(pinned.systemPrompt).not.toContain("defaults.preset");
+
     expect(result.systemPrompt).toContain("read-review is the normal default");
     expect(result.systemPrompt).toContain("Use read-collect when the lane gathers bounded facts");
     expect(result.systemPrompt).toContain("Use read-analyze when it must explain behavior or root cause");

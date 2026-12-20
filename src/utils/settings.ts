@@ -126,6 +126,30 @@ export interface ExperimentalConfig {
   durableAgents: boolean;
 }
 
+/** Canonical preset names, cheapest to most capable. */
+export const PRESET_NAMES = ["economy", "balanced", "quality", "critical"] as const;
+export type PresetName = (typeof PRESET_NAMES)[number];
+const PRESET_NAME_SET = new Set<string>(PRESET_NAMES);
+/** Preset used when auto mode has no request and no configured default. */
+export const DEFAULT_PRESET_NAME: PresetName = "balanced";
+
+/** `auto` lets each spawn request a preset; `manual` pins `defaultPreset`. */
+export type PresetMode = "auto" | "manual";
+export type PresetSource = "auto" | "manual" | "default";
+
+/**
+ * One preset's own favorite tiers. Inherited tiers come from `extends`, then
+ * from the top-level legacy `favoriteModels`. Presets never bind a harness.
+ */
+export interface PresetConfig {
+  extends?: PresetName;
+  favoriteModels?: Partial<Record<CanonicalFavoriteModelSlot, FavoriteModelConfig>>;
+}
+
+export function isPresetName(value: unknown): value is PresetName {
+  return typeof value === "string" && PRESET_NAME_SET.has(value);
+}
+
 export const DEFAULT_ACTIVITY_COLORS = {
   name: "#50FA7B",
   model: "#FFD700",
@@ -154,6 +178,12 @@ export interface PiExtendedTeamsSettings {
   agentSessions: AgentSessionsConfig;
   debug: DebugConfig;
   experimental: ExperimentalConfig;
+  /** Global-only preset selection mode; omitted when presets are unconfigured. */
+  presetMode?: PresetMode;
+  /** Auto-mode fallback and manual-mode pin. */
+  defaultPreset?: PresetName;
+  /** Global-only preset overlays. Absent keeps legacy favorite resolution. */
+  presets?: Partial<Record<PresetName, PresetConfig>>;
 }
 
 export const DEFAULT_WRITE_AGENT_MAX_CONCURRENT = 100;
@@ -402,6 +432,38 @@ function applyLayer(acc: PiExtendedTeamsSettings, raw: any, options: { favoriteM
   }
 }
 
+function presetFavoriteModelsFromRaw(raw: any): Partial<Record<CanonicalFavoriteModelSlot, FavoriteModelConfig>> {
+  const result: Partial<Record<CanonicalFavoriteModelSlot, FavoriteModelConfig>> = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return result;
+  const canonical = canonicalizeFavoriteModelKeys(raw, { preserveUnknown: false });
+  for (const slot of FAVORITE_MODEL_SLOTS) {
+    const value = canonical[slot];
+    // Presets select Pi models only; harness bindings stay on legacy tiers.
+    if (!value || typeof value !== "object" || Array.isArray(value) || value.harness !== undefined) continue;
+    const model = normalizeQualifiedModel(String(value.model ?? ""));
+    const thinking = normalizeThinking(value.thinking);
+    if (model && thinking) result[slot] = { model, thinking };
+  }
+  return result;
+}
+
+/** Apply the global-only preset fields. Invalid names and values are ignored. */
+function applyPresetLayer(acc: PiExtendedTeamsSettings, raw: any): void {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  if (raw.presetMode === "auto" || raw.presetMode === "manual") acc.presetMode = raw.presetMode;
+  if (isPresetName(raw.defaultPreset)) acc.defaultPreset = raw.defaultPreset;
+  if (!raw.presets || typeof raw.presets !== "object" || Array.isArray(raw.presets)) return;
+  const presets: Partial<Record<PresetName, PresetConfig>> = {};
+  for (const name of PRESET_NAMES) {
+    const value = raw.presets[name];
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    const preset: PresetConfig = { favoriteModels: presetFavoriteModelsFromRaw(value.favoriteModels) };
+    if (isPresetName(value.extends) && value.extends !== name) preset.extends = value.extends;
+    presets[name] = preset;
+  }
+  if (Object.keys(presets).length > 0) acc.presets = presets;
+}
+
 /**
  * Load merged settings: defaults < global < project.
  */
@@ -412,7 +474,10 @@ export function loadSettings(options?: {
   const homeDir = options?.homeDir ?? os.homedir();
   const acc: PiExtendedTeamsSettings = structuredClone(DEFAULT_SETTINGS);
 
-  applyLayer(acc, readJson(globalSettingsPath(homeDir)));
+  const globalRaw = readJson(globalSettingsPath(homeDir));
+  applyLayer(acc, globalRaw);
+  // Presets are global-only for the same reason as favorite model slots.
+  applyPresetLayer(acc, globalRaw);
   if (options?.projectDir) {
     // Favorite model slots are intentionally global-only: /agents-favorite-models
     // writes ~/.pi/agent/pi-extended-teams/settings.json, so spawn resolution must
@@ -465,7 +530,7 @@ function canonicalizeFavoriteModelKeys(
 export function setGlobalFavoriteModel(
   slot: FavoriteModelSlot,
   config: FavoriteModelConfig,
-  options?: { homeDir?: string }
+  options?: { homeDir?: string; preset?: PresetName }
 ): void {
   const canonicalSlot = normalizeFavoriteModelSlot(slot);
   if (!canonicalSlot) throw new Error(`Unknown favorite model slot "${slot}".`);
@@ -475,6 +540,13 @@ export function setGlobalFavoriteModel(
   if (!thinking) throw new Error(`Favorite model slot "${canonicalSlot}" requires a valid thinking level.`);
 
   const filePath = globalSettingsPath(options?.homeDir ?? os.homedir());
+  if (options?.preset !== undefined) {
+    updateGlobalPresetFavoriteModels(filePath, options.preset, (favoriteModels) => {
+      favoriteModels[canonicalSlot] = { model, thinking };
+      return favoriteModels;
+    });
+    return;
+  }
   const raw = readRawSettingsObject(filePath);
   const existing = raw.favoriteModels && typeof raw.favoriteModels === "object" && !Array.isArray(raw.favoriteModels)
     ? raw.favoriteModels
@@ -488,6 +560,7 @@ export function setGlobalFavoriteModel(
 export function clearGlobalFavoriteModels(options?: {
   homeDir?: string;
   slot?: FavoriteModelSlot;
+  preset?: PresetName;
 }): void {
   const canonicalSlot = options?.slot ? normalizeFavoriteModelSlot(options.slot) : null;
   if (options?.slot && !canonicalSlot) {
@@ -495,6 +568,14 @@ export function clearGlobalFavoriteModels(options?: {
   }
 
   const filePath = globalSettingsPath(options?.homeDir ?? os.homedir());
+  if (options?.preset !== undefined) {
+    updateGlobalPresetFavoriteModels(filePath, options.preset, (favoriteModels) => {
+      if (canonicalSlot) delete favoriteModels[canonicalSlot];
+      else for (const slot of FAVORITE_MODEL_SLOTS) delete favoriteModels[slot];
+      return favoriteModels;
+    });
+    return;
+  }
   const raw = readRawSettingsObject(filePath);
   const existing = raw.favoriteModels && typeof raw.favoriteModels === "object" && !Array.isArray(raw.favoriteModels)
     ? raw.favoriteModels
@@ -510,9 +591,16 @@ export function clearGlobalFavoriteModels(options?: {
 
 export function replaceGlobalFavoriteModels(
   favoriteModels: Partial<Record<FavoriteModelSlot, FavoriteModelConfig>>,
-  options?: { homeDir?: string }
+  options?: { homeDir?: string; preset?: PresetName }
 ): void {
   const canonicalInput = canonicalizeFavoriteModelKeys(favoriteModels, { preserveUnknown: false });
+  const filePath = globalSettingsPath(options?.homeDir ?? os.homedir());
+  if (options?.preset !== undefined) {
+    // Presets never carry harness bindings; persist only native Pi selections.
+    const next = presetFavoriteModelsFromRaw(canonicalInput);
+    updateGlobalPresetFavoriteModels(filePath, options.preset, () => ({ ...next }));
+    return;
+  }
   const next: Partial<Record<CanonicalFavoriteModelSlot, FavoriteModelConfig>> = {};
   for (const slot of FAVORITE_MODEL_SLOTS) {
     const config = canonicalInput[slot];
@@ -528,10 +616,127 @@ export function replaceGlobalFavoriteModels(
     next[slot] = { model, thinking };
   }
 
-  const filePath = globalSettingsPath(options?.homeDir ?? os.homedir());
   const raw = readRawSettingsObject(filePath);
   raw.favoriteModels = next;
   writeRawSettingsObject(filePath, raw);
+}
+
+function requirePresetName(preset: unknown): PresetName {
+  if (!isPresetName(preset)) {
+    throw new Error(`Unknown preset "${String(preset)}". Use one of: ${PRESET_NAMES.join(", ")}.`);
+  }
+  return preset;
+}
+
+/**
+ * Rewrite one preset's own favorite tiers, preserving its `extends`, other
+ * presets, the legacy top-level tiers, and every unrelated setting.
+ */
+function updateGlobalPresetFavoriteModels(
+  filePath: string,
+  preset: unknown,
+  update: (favoriteModels: Record<string, any>) => Record<string, any>
+): void {
+  const name = requirePresetName(preset);
+  const raw = readRawSettingsObject(filePath);
+  const presets = raw.presets && typeof raw.presets === "object" && !Array.isArray(raw.presets)
+    ? { ...raw.presets }
+    : {};
+  const entry = presets[name] && typeof presets[name] === "object" && !Array.isArray(presets[name])
+    ? { ...presets[name] }
+    : {};
+  const existing = entry.favoriteModels && typeof entry.favoriteModels === "object" && !Array.isArray(entry.favoriteModels)
+    ? entry.favoriteModels
+    : {};
+  entry.favoriteModels = update(canonicalizeFavoriteModelKeys(existing, { preserveUnknown: true }));
+  presets[name] = entry;
+  raw.presets = presets;
+  writeRawSettingsObject(filePath, raw);
+}
+
+/**
+ * Persist the global preset mode. `auto` keeps `defaultPreset`; a preset name
+ * pins it in manual mode.
+ */
+export function setGlobalPresetMode(
+  mode: "auto" | PresetName,
+  options?: { homeDir?: string }
+): void {
+  if (mode !== "auto" && !isPresetName(mode)) {
+    throw new Error(`Unknown preset mode "${String(mode)}". Use auto or one of: ${PRESET_NAMES.join(", ")}.`);
+  }
+  const filePath = globalSettingsPath(options?.homeDir ?? os.homedir());
+  const raw = readRawSettingsObject(filePath);
+  if (mode === "auto") {
+    raw.presetMode = "auto";
+  } else {
+    raw.presetMode = "manual";
+    raw.defaultPreset = mode;
+  }
+  writeRawSettingsObject(filePath, raw);
+}
+
+/** True when at least one valid preset is configured globally. */
+export function hasConfiguredPresets(settings: PiExtendedTeamsSettings): boolean {
+  return !!settings.presets && Object.keys(settings.presets).length > 0;
+}
+
+/**
+ * Effective favorite tiers for one preset: legacy top-level tiers, overlaid by
+ * the `extends` chain from its root, then the preset's own tiers. Legacy tiers
+ * bound to an external harness are never replaced. Throws on an `extends` cycle.
+ */
+export function resolvePresetFavoriteModels(
+  settings: PiExtendedTeamsSettings,
+  preset: PresetName
+): PiExtendedTeamsSettings["favoriteModels"] {
+  const name = requirePresetName(preset);
+  const chain: PresetName[] = [];
+  for (let current: PresetName | undefined = name; current; current = settings.presets?.[current]?.extends) {
+    if (chain.includes(current)) {
+      throw new Error(`Preset "${name}" has an extends cycle: ${[...chain, current].join(" -> ")}.`);
+    }
+    chain.push(current);
+  }
+
+  const favoriteModels: PiExtendedTeamsSettings["favoriteModels"] = { ...settings.favoriteModels };
+  for (const link of chain.reverse()) {
+    const own = settings.presets?.[link]?.favoriteModels ?? {};
+    for (const slot of FAVORITE_MODEL_SLOTS) {
+      const config = own[slot];
+      if (!config?.model || !config.thinking) continue;
+      if (settings.favoriteModels[slot]?.harness !== undefined) continue;
+      favoriteModels[slot] = { model: config.model, thinking: config.thinking };
+    }
+  }
+  return favoriteModels;
+}
+
+export interface ResolvedPreset {
+  preset?: PresetName;
+  presetSource?: PresetSource;
+  favoriteModels: PiExtendedTeamsSettings["favoriteModels"];
+}
+
+/**
+ * Select the preset for one spawn and its effective favorite tiers.
+ *
+ * - No configured presets: legacy `favoriteModels`, even for a valid request.
+ * - Manual mode: the pinned `defaultPreset` (else balanced) wins over requests.
+ * - Auto mode (default): a valid request wins; omitted (or "auto") falls back
+ *   to `defaultPreset`, else balanced. An unknown request throws.
+ */
+export function resolvePreset(settings: PiExtendedTeamsSettings, requested?: unknown): ResolvedPreset {
+  if (!hasConfiguredPresets(settings)) return { favoriteModels: settings.favoriteModels };
+  const fallback = settings.defaultPreset ?? DEFAULT_PRESET_NAME;
+  if (settings.presetMode === "manual") {
+    return { preset: fallback, presetSource: "manual", favoriteModels: resolvePresetFavoriteModels(settings, fallback) };
+  }
+  if (requested === undefined || requested === null || requested === "" || requested === "auto") {
+    return { preset: fallback, presetSource: "default", favoriteModels: resolvePresetFavoriteModels(settings, fallback) };
+  }
+  const preset = requirePresetName(requested);
+  return { preset, presetSource: "auto", favoriteModels: resolvePresetFavoriteModels(settings, preset) };
 }
 
 /** Persist the spawned-agent extension policy without replacing unrelated settings. */

@@ -3,26 +3,36 @@ import {
   clearGlobalFavoriteModels,
   FAVORITE_MODEL_SLOTS,
   globalSettingsPath,
+  hasConfiguredPresets,
+  isPresetName,
   loadSettings,
   normalizeFavoriteModelSlot,
+  PRESET_NAMES,
   replaceGlobalFavoriteModels,
+  resolvePreset,
+  resolvePresetFavoriteModels,
   setGlobalFavoriteModel,
   THINKING_LEVEL_NAMES,
   type CanonicalFavoriteModelSlot,
   type FavoriteModelConfig,
+  type PiExtendedTeamsSettings,
+  type PresetName,
   type ThinkingLevelName,
 } from "../../src/utils/settings";
 import { normalizeQualifiedModel } from "../../src/utils/model-resolution";
 import { resolveExternalHarness } from "../../src/utils/external-harness-config";
 import { clampThinkingLevel, getSupportedThinkingLevels } from "../../src/utils/thinking-levels";
 import { getAvailableModels, type AvailableRegisteredModel } from "../internal/model-selection";
+import { describePresetMode, registerPresetCommand } from "./preset-command";
 
 interface AvailableModelOption extends AvailableRegisteredModel {
   qualified: string;
 }
 
 type FavoriteModelsDraft = Partial<Record<CanonicalFavoriteModelSlot, FavoriteModelConfig>>;
-type PickerColumn = "slots" | "models" | "thinking";
+type PickerColumn = "presets" | "slots" | "models" | "thinking";
+/** `base` edits the top-level favorites that every preset inherits. */
+type PickerScope = "base" | PresetName;
 
 const DEFAULT_THINKING_BY_SLOT: Record<CanonicalFavoriteModelSlot, ThinkingLevelName> = {
   "read-collect": "high",
@@ -35,7 +45,9 @@ const DEFAULT_THINKING_BY_SLOT: Record<CanonicalFavoriteModelSlot, ThinkingLevel
   "write-critical": "max",
 };
 
-const COLUMNS: PickerColumn[] = ["slots", "models", "thinking"];
+const COLUMNS: PickerColumn[] = ["presets", "slots", "models", "thinking"];
+const SLOTS_COLUMN_INDEX = COLUMNS.indexOf("slots");
+const SCOPES: PickerScope[] = ["base", ...PRESET_NAMES];
 
 function formatExternalHarness(name: string, modelSlot: CanonicalFavoriteModelSlot): string {
   try {
@@ -56,13 +68,28 @@ function usage(): string {
   return [
     "Usage:",
     "  /agents-favorite-models",
-    "  /agents-favorite-models set <slot> <provider/model> <thinking>",
-    "  /agents-favorite-models clear <slot>",
-    "  /agents-favorite-models clear",
+    "  /agents-favorite-models set <slot> <provider/model> <thinking> [--preset <preset>]",
+    "  /agents-favorite-models clear <slot> [--preset <preset>]",
+    "  /agents-favorite-models clear [--preset <preset>]",
     "",
     `Slots: ${FAVORITE_MODEL_SLOTS.join(", ")}`,
     `Thinking: ${THINKING_LEVEL_NAMES.join(", ")}`,
+    `Presets: ${PRESET_NAMES.join(", ")} (omit --preset to edit the base favorites; see /agents-preset)`,
   ].join("\n");
+}
+
+function formatPresetSummary(settings: PiExtendedTeamsSettings): string[] {
+  if (!hasConfiguredPresets(settings)) return [];
+  const lines = ["", `Presets (${describePresetMode(settings)}):`];
+  for (const preset of PRESET_NAMES) {
+    const config = settings.presets?.[preset];
+    if (!config) continue;
+    const own = config.favoriteModels ?? {};
+    const slots = FAVORITE_MODEL_SLOTS.filter((slot) => own[slot]?.model && own[slot]?.thinking);
+    const extendsLabel = config.extends ? ` (extends ${config.extends})` : "";
+    lines.push(`- ${preset}${extendsLabel}: ${slots.length === 0 ? "no own tiers" : slots.map((slot) => `${slot} ${own[slot]!.model} · ${own[slot]!.thinking}`).join("; ")}`);
+  }
+  return lines;
 }
 
 function formatCurrentSettings(homeDir?: string): string {
@@ -70,11 +97,40 @@ function formatCurrentSettings(homeDir?: string): string {
   return [
     "Agent favorite models:",
     ...FAVORITE_MODEL_SLOTS.map((slot) => formatSlot(slot, settings.favoriteModels[slot])),
+    ...formatPresetSummary(settings),
     "",
     usage(),
     "",
     `Saved in: ${globalSettingsPath(homeDir)}`,
   ].join("\n");
+}
+
+/** Remove one `--preset <name>` / `--preset=<name>` flag from the argument list. */
+function extractPresetFlag(parts: string[]): { parts: string[]; preset?: PresetName } {
+  const rest: string[] = [];
+  let preset: PresetName | undefined;
+  let seen = false;
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index];
+    let value: string | undefined;
+    if (part === "--preset") {
+      value = parts[index + 1];
+      index += 1;
+    } else if (part.startsWith("--preset=")) {
+      value = part.slice("--preset=".length);
+    } else {
+      rest.push(part);
+      continue;
+    }
+    if (seen) throw new Error("Pass --preset only once.");
+    seen = true;
+    const normalized = value?.toLowerCase();
+    if (!isPresetName(normalized)) {
+      throw new Error(`Unknown preset "${value ?? ""}". Use one of: ${PRESET_NAMES.join(", ")}.`);
+    }
+    preset = normalized;
+  }
+  return { parts: rest, preset };
 }
 
 function normalizeSlot(raw: string | undefined): CanonicalFavoriteModelSlot {
@@ -144,22 +200,70 @@ async function loadScopedModels(ctx: any): Promise<AvailableModelOption[]> {
   return sortAvailableModels(await getAvailableModels(ctx));
 }
 
+function ownFavoriteModels(settings: PiExtendedTeamsSettings, scope: PickerScope): FavoriteModelsDraft {
+  return cloneFavoriteModels(scope === "base" ? settings.favoriteModels : settings.presets?.[scope]?.favoriteModels ?? {});
+}
+
+/** Tiers a preset receives from its extends chain and the base favorites, ignoring its own overrides. */
+function inheritedFavoriteModels(
+  settings: PiExtendedTeamsSettings,
+  scope: PickerScope,
+): { models: FavoriteModelsDraft; error?: string } {
+  if (scope === "base") return { models: {} };
+  const presets = {
+    ...(settings.presets ?? {}),
+    [scope]: { ...(settings.presets?.[scope] ?? {}), favoriteModels: {} },
+  };
+  try {
+    return { models: cloneFavoriteModels(resolvePresetFavoriteModels({ ...settings, presets }, scope)) };
+  } catch (error) {
+    return {
+      models: cloneFavoriteModels(settings.favoriteModels),
+      error: `Could not resolve what ${scope} inherits: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+function activePreset(settings: PiExtendedTeamsSettings): PresetName | undefined {
+  if (!hasConfiguredPresets(settings)) return undefined;
+  try {
+    return resolvePreset(settings).preset;
+  } catch {
+    return undefined;
+  }
+}
+
 async function showFavoriteModelsPicker(ctx: any): Promise<void> {
   const availableModels = await loadScopedModels(ctx);
   const availableSet = new Set(availableModels.map((model) => model.qualified));
-  let draft = cloneFavoriteModels(loadSettings().favoriteModels);
+  let settings = loadSettings();
+  let scopeIndex = 0;
+  let draft = ownFavoriteModels(settings, "base");
+  let inherited = inheritedFavoriteModels(settings, "base");
 
   return ctx.ui.custom((tui: any, theme: any, _keybindings: any, done: () => void) => {
     const colors = defaultTheme(theme);
     let selectedSlotIndex = 0;
-    let activeColumnIndex = 0;
+    let activeColumnIndex = SLOTS_COLUMN_INDEX;
     let modelFilter = "";
     let modelScroll = 0;
     let notice: string | undefined;
 
+    const scope = () => SCOPES[scopeIndex];
+    const presetScope = (): PresetName | undefined => {
+      const current = scope();
+      return current === "base" ? undefined : current;
+    };
     const activeColumn = () => COLUMNS[activeColumnIndex];
     const selectedSlot = () => FAVORITE_MODEL_SLOTS[selectedSlotIndex];
-    const selectedConfig = () => draft[selectedSlot()];
+    /** Presets never override a tier the base favorites bind to an external harness. */
+    const baseHarnessLocked = (slot: CanonicalFavoriteModelSlot) =>
+      presetScope() !== undefined && settings.favoriteModels[slot]?.harness !== undefined;
+    const isInherited = (slot: CanonicalFavoriteModelSlot) =>
+      presetScope() !== undefined && !baseHarnessLocked(slot) && !draft[slot] && inherited.models[slot] !== undefined;
+    const effectiveConfig = (slot: CanonicalFavoriteModelSlot): FavoriteModelConfig | undefined =>
+      baseHarnessLocked(slot) ? settings.favoriteModels[slot] : draft[slot] ?? inherited.models[slot];
+    const selectedConfig = () => effectiveConfig(selectedSlot());
     const selectedModel = () => availableModels.find((model) => model.qualified === selectedConfig()?.model);
     const selectedThinkingLevels = () => {
       const model = selectedModel();
@@ -169,6 +273,23 @@ async function showFavoriteModelsPicker(ctx: any): Promise<void> {
       const filter = modelFilter.trim().toLowerCase();
       if (!filter) return availableModels;
       return availableModels.filter((model) => model.qualified.toLowerCase().includes(filter));
+    };
+    const lockedNotice = (slot: CanonicalFavoriteModelSlot) =>
+      `${slot} is bound to an external harness in the base favorites; presets cannot override it.`;
+
+    const reloadSettings = () => {
+      settings = loadSettings();
+      inherited = inheritedFavoriteModels(settings, scope());
+    };
+
+    const selectScopeByDelta = (delta: number) => {
+      const nextIndex = Math.max(0, Math.min(SCOPES.length - 1, scopeIndex + delta));
+      if (nextIndex === scopeIndex) return;
+      scopeIndex = nextIndex;
+      reloadSettings();
+      draft = ownFavoriteModels(settings, scope());
+      modelScroll = 0;
+      notice = undefined;
     };
 
     const ensureModelVisible = (modelRows: number) => {
@@ -184,11 +305,15 @@ async function showFavoriteModelsPicker(ctx: any): Promise<void> {
       const models = filteredModels();
       if (models.length === 0) return;
       const slot = selectedSlot();
-      const currentModel = draft[slot]?.model;
-      const currentIndex = models.findIndex((model) => model.qualified === currentModel);
+      if (baseHarnessLocked(slot)) {
+        notice = lockedNotice(slot);
+        return;
+      }
+      const current = effectiveConfig(slot);
+      const currentIndex = models.findIndex((model) => model.qualified === current?.model);
       const nextIndex = Math.max(0, Math.min(models.length - 1, (currentIndex >= 0 ? currentIndex : delta > 0 ? -1 : models.length) + delta));
       const model = models[nextIndex];
-      const currentThinking = normalizeThinking(draft[slot]?.thinking ?? DEFAULT_THINKING_BY_SLOT[slot]);
+      const currentThinking = normalizeThinking(current?.thinking ?? DEFAULT_THINKING_BY_SLOT[slot]);
       draft[slot] = {
         model: model.qualified,
         thinking: clampThinkingLevel(model, currentThinking),
@@ -198,11 +323,16 @@ async function showFavoriteModelsPicker(ctx: any): Promise<void> {
 
     const setThinkingByDelta = (delta: number) => {
       const slot = selectedSlot();
-      if (draft[slot]?.harness !== undefined) {
+      if (baseHarnessLocked(slot)) {
+        notice = lockedNotice(slot);
+        return;
+      }
+      const current = effectiveConfig(slot);
+      if (current?.harness !== undefined) {
         notice = "Set effort in the external harness profile, not Pi thinking.";
         return;
       }
-      if (!draft[slot]?.model) {
+      if (!current?.model) {
         notice = `Pick a scoped model for ${slot} before choosing thinking.`;
         return;
       }
@@ -211,11 +341,13 @@ async function showFavoriteModelsPicker(ctx: any): Promise<void> {
         notice = `The selected model for ${slot} is unavailable.`;
         return;
       }
-      const currentThinking = draft[slot]?.thinking ?? DEFAULT_THINKING_BY_SLOT[slot];
+      const currentThinking = current.thinking ?? DEFAULT_THINKING_BY_SLOT[slot];
       const currentIndex = Math.max(0, levels.findIndex((thinking) => thinking === currentThinking));
       const nextIndex = Math.max(0, Math.min(levels.length - 1, currentIndex + delta));
+      // Hitting the end of the list must not turn an inherited tier into an identical override.
+      if (!draft[slot] && levels[nextIndex] === current.thinking) return;
       draft[slot] = {
-        model: draft[slot]?.model ?? null,
+        model: current.model,
         thinking: levels[nextIndex],
       };
       notice = undefined;
@@ -236,6 +368,10 @@ async function showFavoriteModelsPicker(ctx: any): Promise<void> {
     };
 
     const moveActiveSelection = (delta: number) => {
+      if (activeColumn() === "presets") {
+        selectScopeByDelta(delta);
+        return;
+      }
       if (activeColumn() === "slots") {
         selectedSlotIndex = Math.max(0, Math.min(FAVORITE_MODEL_SLOTS.length - 1, selectedSlotIndex + delta));
         return;
@@ -247,18 +383,31 @@ async function showFavoriteModelsPicker(ctx: any): Promise<void> {
       setThinkingByDelta(delta);
     };
 
-    const modelRowsForTerminal = () => Math.max(5, Math.min(14, (tui.terminal?.rows ?? 24) - 13));
+    const modelRowsForTerminal = () => Math.max(5, Math.min(14, (tui.terminal?.rows ?? 24) - 14));
+
+    const buildPresetRows = (): string[] => {
+      const active = activePreset(settings);
+      return SCOPES.map((candidate, index) => {
+        const pointer = index === scopeIndex ? "›" : " ";
+        const marker = candidate !== "base" && candidate === active ? " ●" : "";
+        return `${pointer} ${candidate}${marker}`;
+      });
+    };
 
     const buildSlotRows = (): string[] => {
       return FAVORITE_MODEL_SLOTS.map((slot, index) => {
-        const config = draft[slot];
+        const config = effectiveConfig(slot);
         const selected = index === selectedSlotIndex;
         const pointer = selected ? "›" : " ";
-        if (config?.harness !== undefined) return `${pointer} ${slot}  ${formatExternalHarness(config.harness, slot)}`;
+        const inheritedMark = isInherited(slot) ? "↳ " : "";
+        if (config?.harness !== undefined) {
+          const baseMark = baseHarnessLocked(slot) ? "(base) " : "";
+          return `${pointer} ${slot}  ${inheritedMark}${baseMark}${formatExternalHarness(config.harness, slot)}`;
+        }
         const model = config?.model ?? "empty";
         const thinking = config?.thinking ?? "unset";
         const unavailable = config?.model && !availableSet.has(config.model) ? " !unavailable" : "";
-        return `${pointer} ${slot}  ${model} · ${thinking}${unavailable}`;
+        return `${pointer} ${slot}  ${inheritedMark}${model} · ${thinking}${unavailable}`;
       });
     };
 
@@ -292,13 +441,33 @@ async function showFavoriteModelsPicker(ctx: any): Promise<void> {
       return [styledTitle(theme, title, active), ...rows];
     };
 
+    const presetHeaderLine = () => hasConfiguredPresets(settings)
+      ? `Presets: ${describePresetMode(settings)} · ● active preset · /agents-preset switches auto or pins one`
+      : "Presets: none configured · ← to the presets column and pick one to create it; base favorites apply to every spawn";
+
+    const scopeFooterLine = () => {
+      const preset = presetScope();
+      if (!preset) {
+        return hasConfiguredPresets(settings)
+          ? "Editing base favorites (inherited by every preset)."
+          : "Editing base favorites.";
+      }
+      const config = settings.presets?.[preset];
+      const parent = config?.extends;
+      const extendsLabel = parent ? ` (extends ${parent})` : "";
+      const created = config ? "" : " · not defined yet; the first change creates it";
+      return `Editing preset ${preset}${extendsLabel}${created} · ↳ inherited from ${parent ?? "base favorites"} · delete reverts a tier to inherited`;
+    };
+
     const render = (width: number): string[] => {
       const margin = Math.floor(width * 0.1);
       const innerWidth = Math.max(1, width - margin * 2);
+      const presetWidth = 14;
       const thinkingWidth = 16;
-      const slotWidth = Math.max(28, Math.floor(innerWidth * 0.38));
-      const modelWidth = Math.max(28, innerWidth - slotWidth - thinkingWidth - 6);
+      const slotWidth = Math.max(28, Math.floor(innerWidth * 0.34));
+      const modelWidth = Math.max(24, innerWidth - presetWidth - slotWidth - thinkingWidth - 9);
       const modelRowCount = modelRowsForTerminal();
+      const presetRows = columnRows("presets", buildPresetRows(), activeColumn() === "presets");
       const slotRows = columnRows("slots", buildSlotRows(), activeColumn() === "slots");
       const modelRows = columnRows(
         "scoped models",
@@ -306,18 +475,19 @@ async function showFavoriteModelsPicker(ctx: any): Promise<void> {
         activeColumn() === "models",
       );
       const thinkingRows = columnRows("thinking", buildThinkingRows(), activeColumn() === "thinking");
-      const bodyRows = Math.max(slotRows.length, modelRows.length, thinkingRows.length);
+      const bodyRows = Math.max(presetRows.length, slotRows.length, modelRows.length, thinkingRows.length);
       const lines = [
         colors.accent(colors.bold("Agent favorite models")),
         colors.dim(`${availableModels.length} scoped model(s) available from this Pi session · saves to ${globalSettingsPath()}`),
         colors.dim("←/→: move columns · ↑/↓: change selection · type anywhere to filter model names"),
         colors.success("Changes auto-save · esc/enter: leave · delete: clear slot · ctrl+a: clear all"),
+        colors.dim(presetHeaderLine()),
         colors.dim("Other harnesses: ask your model to read pi-extended-teams/docs/external-harnesses.md."),
         "",
       ];
 
-      const columns = [slotRows, modelRows, thinkingRows];
-      const widths = [slotWidth, modelWidth, thinkingWidth];
+      const columns = [presetRows, slotRows, modelRows, thinkingRows];
+      const widths = [presetWidth, slotWidth, modelWidth, thinkingWidth];
       for (let index = 0; index < bodyRows; index += 1) {
         const cells = columns.map((rows, column) => {
           const cell = padToWidth(rows[index] ?? "", widths[column] - 2);
@@ -326,13 +496,22 @@ async function showFavoriteModelsPicker(ctx: any): Promise<void> {
         lines.push(cells.join(" │ "));
       }
 
+      const slot = selectedSlot();
       const config = selectedConfig();
       lines.push("");
+      lines.push(colors.dim(scopeFooterLine()));
       const selection = config?.harness !== undefined
-        ? formatExternalHarness(config.harness, selectedSlot())
+        ? formatExternalHarness(config.harness, slot)
         : `${config?.model ?? "empty"} · ${config?.thinking ?? "unset"}`;
-      lines.push(colors.dim(`Selected ${selectedSlot()}: ${selection}`));
-      if (config?.harness !== undefined) lines.push(colors.dim("Selecting a scoped model switches this tier back to Pi. Edit the external profile for CLI options."));
+      lines.push(colors.dim(`Selected ${slot}: ${selection}${isInherited(slot) ? " (inherited)" : ""}`));
+      if (baseHarnessLocked(slot)) {
+        lines.push(colors.dim(lockedNotice(slot)));
+      } else if (config?.harness !== undefined) {
+        lines.push(colors.dim("Selecting a scoped model switches this tier back to Pi. Edit the external profile for CLI options."));
+      }
+      if (inherited.error) {
+        lines.push(colors.warning(inherited.error));
+      }
       if (notice) {
         lines.push(colors.warning(notice));
       }
@@ -355,6 +534,7 @@ async function showFavoriteModelsPicker(ctx: any): Promise<void> {
         return;
       }
       const previous = cloneFavoriteModels(draft);
+      const previousScope = scope();
       if (matchesKey(data, Key.right)) {
         moveColumn(1);
       } else if (matchesKey(data, Key.left)) {
@@ -374,9 +554,12 @@ async function showFavoriteModelsPicker(ctx: any): Promise<void> {
         modelFilter += data;
         modelScroll = 0;
       }
-      if (JSON.stringify(draft) !== JSON.stringify(previous)) {
+      // Switching scope loads another draft; only edits within one scope are saved.
+      if (scope() === previousScope && JSON.stringify(draft) !== JSON.stringify(previous)) {
+        const preset = presetScope();
         try {
-          replaceGlobalFavoriteModels(draft);
+          replaceGlobalFavoriteModels(draft, preset ? { preset } : undefined);
+          reloadSettings();
         } catch (error) {
           draft = previous;
           notice = `Could not save changes: ${error instanceof Error ? error.message : String(error)}`;
@@ -397,14 +580,17 @@ async function showFavoriteModelsPicker(ctx: any): Promise<void> {
 }
 
 export function registerFavoriteModelsCommand(pi: any): void {
+  registerPresetCommand(pi);
   pi.registerCommand("agents-favorite-models", {
-    description: "View or configure favorite model/thinking slots for spawned agents.",
+    description: "View or configure favorite model/thinking slots and presets for spawned agents.",
     handler: async (args: string, ctx: any) => {
-      const parts = args.trim().split(/\s+/).filter(Boolean);
-      const action = parts[0];
-
       try {
+        const { parts, preset } = extractPresetFlag(args.trim().split(/\s+/).filter(Boolean));
+        const action = parts[0];
+        const scopeLabel = preset ? ` in preset ${preset}` : "";
+
         if (!action) {
+          if (preset) throw new Error(`--preset needs set or clear.\n${usage()}`);
           if (ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
             await showFavoriteModelsPicker(ctx);
             return;
@@ -414,7 +600,7 @@ export function registerFavoriteModelsCommand(pi: any): void {
         }
 
         if (action === "set") {
-          if (parts.length !== 4) throw new Error(`Expected: set <slot> <provider/model> <thinking>.\n${usage()}`);
+          if (parts.length !== 4) throw new Error(`Expected: set <slot> <provider/model> <thinking> [--preset <preset>].\n${usage()}`);
           const slot = normalizeSlot(parts[1]);
           const model = normalizeModel(parts[2]);
           const thinking = normalizeThinking(parts[3]);
@@ -426,20 +612,23 @@ export function registerFavoriteModelsCommand(pi: any): void {
               `Thinking level "${thinking}" is not available for ${model}. Use one of: ${supportedThinking.join(", ")}.`,
             );
           }
-          setGlobalFavoriteModel(slot, { model, thinking });
-          ctx.ui.notify(`Set ${slot} to ${model} · ${thinking}.`, "info");
+          if (preset && loadSettings().favoriteModels[slot]?.harness !== undefined) {
+            throw new Error(`${slot} is bound to an external harness in the base favorites; presets cannot override it.`);
+          }
+          setGlobalFavoriteModel(slot, { model, thinking }, preset ? { preset } : undefined);
+          ctx.ui.notify(`Set ${slot}${scopeLabel} to ${model} · ${thinking}.`, "info");
           return;
         }
 
         if (action === "clear") {
-          if (parts.length > 2) throw new Error(`Expected: clear [slot].\n${usage()}`);
+          if (parts.length > 2) throw new Error(`Expected: clear [slot] [--preset <preset>].\n${usage()}`);
           if (parts[1]) {
             const slot = normalizeSlot(parts[1]);
-            clearGlobalFavoriteModels({ slot });
-            ctx.ui.notify(`Cleared ${slot}.`, "info");
+            clearGlobalFavoriteModels(preset ? { slot, preset } : { slot });
+            ctx.ui.notify(`Cleared ${slot}${scopeLabel}.`, "info");
           } else {
-            clearGlobalFavoriteModels();
-            ctx.ui.notify("Cleared all agent favorite model slots.", "info");
+            clearGlobalFavoriteModels(preset ? { preset } : undefined);
+            ctx.ui.notify(preset ? `Cleared all tiers in preset ${preset}.` : "Cleared all agent favorite model slots.", "info");
           }
           return;
         }

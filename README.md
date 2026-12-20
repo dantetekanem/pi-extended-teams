@@ -58,11 +58,17 @@ Run `/pi-extended-teams-onboard` for setup recommendations, then ask for what yo
 
 External runs need an installed CLI. Inside Herdr each run gets a sibling pane; elsewhere the CLI runs headless, so its profile must let it work without asking for approval. Ask your model to read [the external harness setup guide](docs/external-harnesses.md) to configure profiles in `~/.pi/agent/pi-extended-teams/settings.json`.
 
-Set `favoriteModels.<tier>.harness` to a profile name for automatic selection. Spawn calls select only `model_slot`; `harness` overrides are rejected. The existing picker displays the harness and its arguments. Unbound tiers stay native; missing external prerequisites fail without falling back to Pi.
+Set `favoriteModels.<tier>.harness` to a profile name for automatic selection. A spawn selects a tier and optionally a preset. A preset cannot override a harness binding. The existing picker displays the harness and its arguments. Unbound tiers stay native; missing external prerequisites fail without falling back to Pi.
 
 External agents write private temporary report artifacts. Pi validates and saves the report before notifying the spawning owner; an idle or finished CLI alone does not count as completion. Pi does not mirror external transcripts, tool activity, tokens, or cost. Assigned checks, automatic repair, checkpoints, and batch-report grouping remain native-only.
 
 ## Documentation
+
+### Agent presets
+
+Use `/agents-preset` to inspect the current mode. `/agents-preset auto` lets the lead choose a preset for each assignment. `/agents-preset economy`, `balanced`, `quality` or `critical` pins a global choice for new agents. Edit tiers in the presets column of `/agents-favorite-models`. With no presets, existing favorites still apply.
+
+See [preset configuration and escalation](docs/reference.md#agent-presets) for inheritance, swarm defaults and cost attribution.
 
 [Agent reference](docs/reference.md) covers tiers, keyboard controls, Herdr eligibility, configuration, checks, repair, checkpoints, and extension integration. [External harnesses](docs/external-harnesses.md) covers CLI profiles, tier bindings, permissions, and limits. [The teams skill](skills/teams.md) has orchestration and handoff examples. See [the changelog](CHANGELOG.md) for release history.
 

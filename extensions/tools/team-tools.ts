@@ -2,6 +2,9 @@ import crypto from "node:crypto";
 import { Type } from "@sinclair/typebox";
 import { StringEnum } from "../internal/schema";
 import { isTeamsDebugEnabled, teamDebugLogPath, writeTeamsDebugEvent } from "../internal/debug";
+import { memberPresetFields } from "../../src/utils/member-preset";
+import { presetLabel, selectSpawnPreset } from "./spawn-preset";
+import { getSupportedThinkingLevels } from "../../src/utils/thinking-levels";
 import { getCurrentQualifiedModel, getModelSelectionState, requireQualifiedKnownModel } from "../internal/model-selection";
 import { getPiSessionId } from "../internal/session-files";
 import { createSessionContextReference, removeSessionContextReference } from "../internal/session-context-reference";
@@ -118,6 +121,7 @@ interface SpawnTeammateOptions {
   signal?: AbortSignal;
   completionGroup?: CompletionGroupBinding;
   nestedParent?: {
+    preset?: string;
     teamName: string;
     name: string;
     lifecycleRunId: string;
@@ -148,6 +152,7 @@ function queuedRosterFields({ member }: QueuedReadSpawn) {
   return {
     name: member.name, role: member.role || member.agentType || "read", model: member.model,
     modelSlot: member.modelSlot, thinking: member.thinking, runId: member.lifecycleRunId,
+    ...memberPresetFields(member),
     parentAgentName: member.parentAgentName, parentRunId: member.parentLifecycleRunId, groupId: member.completionGroup?.groupId,
   };
 }
@@ -223,7 +228,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     const slot = requireSpawnLevel(params, context);
     if (externalHarnessForSpawn(params, ctx)) return undefined;
     const settings = loadSettings({ projectDir: params.cwd || ctx.cwd });
-    const configured = settings.favoriteModels[slot];
+    const configured = selectSpawnPreset(settings, slot, params).favoriteModels[slot];
     if (configured?.model && configured.thinking) return configured.model;
 
     const currentModel = getCurrentQualifiedModel(ctx);
@@ -275,6 +280,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
       resolvedCategory: category,
       requestedModelSlot: canonicalPersistedModelSlot(params.model_slot) ?? null,
       modelSlot: canonicalPersistedModelSlot(member.modelSlot) ?? null,
+      ...memberPresetFields(member),
       ...(member.externalHarness ? { harness: member.externalHarness.name, harnessKind: member.externalHarness.kind } : {}),
       sessionContext: member.sessionContext ?? "none",
       sessionContextAvailable: null,
@@ -1217,11 +1223,13 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
       ? requireNestedReadSpawnLevel(params, `Nested read agent ${safeName}`)
       : requireSpawnLevel(params, `Agent ${safeName}`);
     const role: AgentRole = roleForFavoriteModelSlot(modelSlot);
-    const configuredFavorite = settings.favoriteModels[modelSlot];
+    const selection = externalHarness ? { favoriteModels: settings.favoriteModels, decision: {} }
+      : selectSpawnPreset(settings, modelSlot, spawnOptions.nestedParent ?? params);
+    const configuredFavorite = selection.favoriteModels[modelSlot];
     const requestedFavoriteModel = configuredFavorite?.model && configuredFavorite.thinking ? configuredFavorite.model : undefined;
     const currentModel = getCurrentQualifiedModel(ctx);
     const { availableModels } = externalHarness ? { availableModels: [] } : await getModelSelectionState(ctx, ctx.cwd, [teamConfig.defaultModel, requestedFavoriteModel, currentModel].filter(Boolean) as string[]);
-    const resolved = externalHarness ? { model: null, thinking: null, modelSource: "none" as const } : resolveModel(settings, {
+    const resolved = externalHarness ? { model: null, thinking: null, modelSource: "none" as const } : resolveModel({ ...settings, favoriteModels: selection.favoriteModels }, {
       role,
       modelSlot,
       explicitModel: null,
@@ -1239,6 +1247,12 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     }
 
     const chosenThinking = (externalHarness ? undefined : resolved.thinking ?? ctx.thinkingLevel ?? null) as Member["thinking"];
+    if ("preset" in selection.decision && chosenThinking && configuredFavorite?.thinking) {
+      const registered = availableModels.find(m => `${m.provider}/${m.model}` === chosenModel);
+      if (registered && !getSupportedThinkingLevels(registered).includes(chosenThinking)) {
+        throw new Error(`Preset ${selection.decision.preset}: ${chosenModel} does not support thinking ${chosenThinking}.`);
+      }
+    }
     const debugLogPath = role === "write" && isTeamsDebugEnabled(settings) ? teamDebugLogPath(safeTeamName) : undefined;
 
     const member: Member = {
@@ -1248,6 +1262,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
       role,
       category: params.category,
       modelSlot,
+      ...selection.decision,
       model: chosenModel,
       ...(externalHarness ? { externalHarness, backendType: "external-harness" } : {}),
       joinedAt: Date.now(),
@@ -1434,7 +1449,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
       ? `Agent ${name} queued at position ${result.details.queuePosition}.`
       : `Agent ${name} started (${result.details.role}, ${result.details.mode || "in-process"}).`;
     return {
-      content: [{ type: "text", text: `${outcome}\n${AGENT_WAIT_CONTRACT}` }],
+      content: [{ type: "text", text: `${outcome}${presetLabel(result.details)}\n${AGENT_WAIT_CONTRACT}` }],
       details: { ...result.details, name, session: sessionName },
     };
   }
@@ -1474,6 +1489,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     }, options.isHostAttached ? options.getSessionCtx?.() ?? binding.outerCtx : binding.outerCtx, {
       peerPlan,
       nestedParent: {
+        preset: binding.parent.preset,
         teamName: binding.teamName,
         name: binding.parent.name,
         lifecycleRunId: binding.parentRunId,
@@ -1654,7 +1670,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
         }
 
         const lines = [`Spawned ${spawned.length}/${params.agents.length} agents in the current Pi session.`];
-        for (const item of spawned) lines.push(`- ${item.name}: ${item.queued ? `queued at position ${item.queuePosition}` : `${item.role}, ${item.mode || "in-process"}`}`);
+        for (const item of spawned) lines.push(`- ${item.name}: ${item.queued ? `queued at position ${item.queuePosition}` : `${item.role}, ${item.mode || "in-process"}`}${presetLabel(item)}`);
         for (const item of failed) lines.push(`- ${item.name}: failed — ${item.error}`);
         lines.push(AGENT_WAIT_CONTRACT);
         return { content: [{ type: "text", text: lines.join("\n") }], details: { session: sessionName, spawned, failed,

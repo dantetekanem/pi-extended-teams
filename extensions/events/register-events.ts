@@ -10,7 +10,7 @@ import { cleanupAgentSessionFolders, cleanupOrphanedTeams } from "../internal/se
 import { summarizeSessionUsage } from "../internal/session-usage";
 import { formatElapsed, formatTokenCount } from "../ui/renderers";
 import { isWorkflowSpawnedMember } from "../../src/utils/workflow-metadata";
-import { globalSettingsPath, projectSettingsPath } from "../../src/utils/settings";
+import { globalSettingsPath, loadSettings, projectSettingsPath } from "../../src/utils/settings";
 import { normalizeRepairPolicy } from "../../src/results/repair-policy";
 import { generateLifecycleRunId } from "../../src/utils/lifecycle-tombstone";
 import { cleanupStaleSessionContextReferences } from "../internal/session-context-reference";
@@ -430,7 +430,14 @@ export function registerExtensionEvents(pi: any, options: RegisterEventsOptions)
   pi.on("before_agent_start", async (event: any) => {
     const teamName = options.getTeamName();
     if (!options.isTeammate) {
-      return { systemPrompt: event.systemPrompt + LEAD_ORCHESTRATION_GUIDANCE };
+      const settings = loadSettings();
+      let guidance = "";
+      if (settings.presets) {
+        guidance = settings.presetMode === "manual"
+          ? `\n- Agent preset pinned to ${settings.defaultPreset}; omit preset arguments.`
+          : `\n- Choose preset alongside model_slot for each spawn, or defaults.preset with per-agent overrides in a swarm. Available: ${Object.keys(settings.presets).join(", ")}. Use economy for deterministic, reversible work or collection; balanced for everyday features and review; quality for uncertain, complex or cross-module work; critical for serious security, concurrency, recovery or data-integrity risk. Consider scope and reversibility, not prompt length. Reassess before each new spawn. On escalation include initial_preset and escalation_reason. Do not restart active agents to change presets.`;
+      }
+      return { systemPrompt: event.systemPrompt + LEAD_ORCHESTRATION_GUIDANCE + guidance };
     }
     const systemPrompt = `${event.systemPrompt}\n\n${SPAWNED_AGENT_COMMUNICATION_GUIDANCE}`;
     if (firstTurn) {

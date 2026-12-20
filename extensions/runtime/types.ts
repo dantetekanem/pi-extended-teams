@@ -42,6 +42,10 @@ export interface RunningReadAgent extends ManagedReadAgentLifecycleState {
   model?: string;
   thinking?: string;
   modelSlot?: string;
+  preset?: string;
+  presetSource?: string;
+  initialPreset?: string;
+  escalationReason?: string;
   latestAssistantSnippet?: string;
   assistantProgressNormalizedTail?: string;
   assistantProgressTailTruncated?: boolean;
@@ -92,6 +96,10 @@ export interface CompletedAgentReport {
   model?: string;
   thinking?: string;
   modelSlot?: string;
+  preset?: string;
+  presetSource?: string;
+  initialPreset?: string;
+  escalationReason?: string;
   color?: string;
   requestedBy?: string;
   initialPrompt?: string;

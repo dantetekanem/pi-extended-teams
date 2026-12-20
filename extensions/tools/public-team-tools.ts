@@ -1,13 +1,18 @@
 import { Type } from "@sinclair/typebox";
 import { StringEnum } from "../internal/schema";
-import { ACCEPTED_FAVORITE_MODEL_SLOTS } from "../../src/utils/settings";
+import { ESCALATION_REASONS } from "./spawn-preset";
+import { ACCEPTED_FAVORITE_MODEL_SLOTS, PRESET_NAMES } from "../../src/utils/settings";
 import { CheckPolicySchema } from "../../src/results/check-policy";
 import { RepairPolicySchema } from "../../src/results/repair-policy";
 import { CheckpointPolicySchema } from "../../src/results/checkpoint-policy";
 import { CompletionGroupPolicySchema } from "../../src/results/completion-group";
 
 const levelDescription = "Required intent tier. Configured favorites take priority; an unconfigured tier inherits the current lead model and thinking. Read tiers: read-collect gathers bounded facts without owning the conclusion; read-review is the normal default for focused review, verification, and bounded synthesis; read-analyze explains behavior or root cause across connected evidence; read-critical is only for irreducible high-stakes security, architecture, concurrency, migration, or data-correctness reasoning. Write tiers: write-patch makes a narrow localized change; write-feature implements a bounded feature with a known design; write-system owns a cross-cutting integration or refactor within explicitly claimed files; write-critical is only for high-risk security, concurrency, recovery, migration, or data-integrity changes. Prefer canonical tiers; legacy reading-*/writing-* aliases remain accepted for this minor release. Do not pass role, model, thinking, or harness directly; see README.md.";
+const preset = Type.Optional(StringEnum(PRESET_NAMES, { description: "Execution preset for this assignment. Manual pins take precedence." }));
 const base = {
+  preset,
+  initial_preset: Type.Optional(StringEnum(PRESET_NAMES, { description: "Only on escalation: earlier preset of this assignment." })),
+  escalation_reason: Type.Optional(StringEnum(ESCALATION_REASONS, { description: "Why new evidence requires a higher preset. Supply with initial_preset." })),
   name: Type.Optional(Type.String({ description: "Stable display name. Defaults to a generated agent name." })),
   prompt: Type.String({ description: "The agent's assignment, relevant prior context, evidence already gathered, constraints, and report shape." }),
   cwd: Type.Optional(Type.String({ description: "Working directory. Defaults to the lead session cwd." })),
@@ -38,6 +43,7 @@ export const publicTeamToolMetadata = {
     description: "Spawn a batch by intent tier only. Configured favorites take priority; unconfigured tiers inherit the current lead model and thinking. Give each lane the relevant goal, decisions, prior attempts, inspected evidence, constraints, and expected delta. Use session_context=lazy selectively as an on-demand fallback, never instead of a good mission prompt. Use read-review as the normal default, read-collect for bounded collection lanes, read-analyze for connected explanation, and read-critical only for irreducible high-stakes reasoning; choose write-patch/feature/system/critical by edit scope and risk. Each spawned lane is delegation-locked: do not duplicate or take it over. After unrelated work is done, end the turn so automatic reports can resume you. One get_agent_status snapshot is allowed when current status is needed; never sleep, busy-wait, repeatedly read inbox/status, or intervene early. Synthesize only after actual reports; intervene only on blocker/error, actual failure, or explicit cancellation. Each agent gets model_slot directly or from defaults; never pass role, model, thinking, or harness directly.",
     parameters: Type.Object({
       defaults: Type.Optional(Type.Object({
+        preset,
         cwd: Type.Optional(Type.String()), checks: Type.Optional(CheckPolicySchema), repair: Type.Optional(RepairPolicySchema),
         checkpoint: Type.Optional(CheckpointPolicySchema), model_slot: Type.Optional(StringEnum(ACCEPTED_FAVORITE_MODEL_SLOTS, { description: levelDescription })),
         metadata: Type.Optional(Type.Record(Type.String(), Type.Any())),

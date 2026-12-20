@@ -2,6 +2,29 @@
 
 Setup, controls, and orchestration contracts for [pi-extended-teams](../README.md).
 
+## Agent presets
+
+A tier (`model_slot`) describes **what** an agent does. A `preset` selects the model and thinking for that tier. It never changes permissions, the lead model or an external harness. Presets live only in `~/.pi/agent/pi-extended-teams/settings.json`. Without a preset map, spawns use the original favorites. Example (replace the model with an available provider/model):
+
+```json
+{
+  "presetMode": "auto",
+  "defaultPreset": "balanced",
+  "presets": {
+    "balanced": { "favoriteModels": { "read-review": { "model": "provider/model", "thinking": "medium" } } },
+    "economy": { "extends": "balanced", "favoriteModels": { "read-review": { "model": "provider/model", "thinking": "low" } } },
+    "quality": { "extends": "balanced", "favoriteModels": { "read-review": { "model": "provider/model", "thinking": "high" } } },
+    "critical": { "extends": "quality" }
+  }
+}
+```
+
+- `/agents-preset` shows the mode and effective tiers. `/agents-preset quality` pins quality globally, overriding lead requests. `/agents-preset auto` unpins; the last pin remains the fallback for calls omitting `preset`. The initial fallback is balanced. A named but undefined preset uses base favorites.
+- In `/agents-favorite-models`, go left from slots and use Up/Down to browse base and presets. `↳` marks inheritance. Delete removes an override. Text `set` and `clear` also accept `--preset quality`. Resolution applies base, ancestors, then own overrides; cycles fail. A base harness always wins.
+- In auto mode the lead assesses scope, uncertainty, risk and reversibility as part of planning, not via a separate classifier. Choose economy for mechanical tasks, balanced for routine work, quality for complex integration, critical for serious risk. With balanced configured, auto economy requests for `*-critical` tiers are raised to balanced. Manual mode takes priority. Model and thinking availability are checked before native launch.
+- Supply `preset` on `spawn_agent`, or `defaults.preset` on `spawn_swarm_agents` with optional per-agent overrides. Nested read helpers inherit the writer's preset unless manually pinned. Existing agents are not restarted. The public in-process queue keeps its admitted selection. Legacy terminal queues are separate.
+- If risk increases, choose a higher preset for the next assignment and include e.g. `"initial_preset":"balanced", "preset":"critical", "escalation_reason":"data_integrity"`. Reason codes: `scope_growth`, `uncertainty`, `architecture`, `security`, `data_integrity`, `recovery`, `concurrency`. These describe the lead's decision, not a verified history. The activity view shows the selection. Final native cost telemetry records `preset`, `presetSource` (auto/manual/default), `model`, `thinking` and, for escalation, `initialPreset` and `escalationReason`.
+
 ## Intent tiers
 
 Every public spawn requires `model_slot`. Configured favorites take priority; unset tiers inherit the current lead model and thinking level. Direct `role`, `model`, and `thinking` spawn fields are not supported.

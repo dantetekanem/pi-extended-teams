@@ -45,6 +45,12 @@ export interface AgentUsageTelemetry {
   completedAt: number;
   parentLifecycleRunId?: string;
   modelSlot?: string;
+  model?: string;
+  thinking?: string;
+  preset?: string;
+  presetSource?: string;
+  initialPreset?: string;
+  escalationReason?: string;
   entries: RecordedUsageEntry[];
 }
 export interface AgentCostSnapshot {
@@ -60,6 +66,12 @@ export interface AgentCostBreakdown {
   childSessionId?: string;
   agentName?: string;
   modelSlot?: string;
+  model?: string;
+  thinking?: string;
+  preset?: string;
+  presetSource?: string;
+  initialPreset?: string;
+  escalationReason?: string;
   costUsd: number | null;
   accounting: "included" | "duplicate" | "excluded" | "incomplete";
 }
@@ -94,6 +106,10 @@ const object = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
 const validCost = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
 const identity = (receipt: Receipt) => JSON.stringify([receipt.rootSessionId, receipt.teamName, receipt.lifecycleRunId]);
+/** Attribution copied from a validated telemetry receipt into the per-run breakdown. */
+const TELEMETRY_RUN_FIELDS = [
+  "agentName", "modelSlot", "model", "thinking", "preset", "presetSource", "initialPreset", "escalationReason",
+] as const;
 
 function recordedUsage(value: unknown): RecordedUsage | null | undefined {
   if (value === null) return null;
@@ -249,7 +265,7 @@ export function createCombinedSessionCost(initialHost: CostHost) {
           if (typeof receipt.childSessionId === "string") run.childSessionId = receipt.childSessionId;
           const telemetry = object(receipt.telemetry);
           if (telemetry.schemaVersion === 1) {
-            for (const field of ["agentName", "modelSlot"] as const) {
+            for (const field of TELEMETRY_RUN_FIELDS) {
               if (typeof telemetry[field] === "string") run[field] = telemetry[field];
             }
           }

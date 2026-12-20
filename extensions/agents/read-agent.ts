@@ -26,6 +26,7 @@ import { registerSpawnedAgentCommunicationGuard, SPAWNED_AGENT_COMMUNICATION_GUI
 import { requireWriteAgentTeam } from "../team/roster";
 import { isPiPromptPlanningMember, shouldSuppressLeadReportInjection } from "../../src/utils/workflow-metadata";
 import { canonicalPersistedModelSlot, loadSettings, requireFavoriteModelLevel } from "../../src/utils/settings";
+import { memberPresetFields, settingsForMemberPreset } from "../../src/utils/member-preset";
 import { parseQualifiedModel } from "../../src/utils/model-resolution";
 import { closePersistedRecipient } from "../team/recipient-closure";
 import { generateExtensionInstanceId, generateLifecycleRunId, withLifecycleTombstoneLock } from "../../src/utils/lifecycle-tombstone";
@@ -526,6 +527,7 @@ async function recordReadAgentReportEvent(
       model: member.model,
       thinking: member.thinking,
       modelSlot,
+      ...memberPresetFields(member),
       color: color || member.color,
       requestedBy: member.requestedBy,
       source: "read-agent",
@@ -534,6 +536,7 @@ async function recordReadAgentReportEvent(
       metadata: {
         ...(member.prompt ? { initialPrompt: member.prompt } : {}),
         ...(modelSlot ? { modelSlot } : {}),
+        ...memberPresetFields(member),
         ...(member.parentLifecycleRunId ? { parentLifecycleRunId: member.parentLifecycleRunId } : {}),
         ...reportMetadata,
       },
@@ -656,7 +659,7 @@ async function ensureReadHelperCompletionMessages(
 }
 
 function assertMemberUsesConfiguredLevel(member: Member): void {
-  const settings = loadSettings({ projectDir: member.cwd });
+  const settings = settingsForMemberPreset(member);
   const level = requireFavoriteModelLevel(settings, member.modelSlot);
   const role = member.role || "read";
   if (role !== level.role) {
@@ -716,6 +719,7 @@ export async function runReadAgentInProcess(
     model: member.model,
     thinking: member.thinking,
     modelSlot,
+    ...memberPresetFields(member),
     finished,
     resolveFinished,
     startupState: "pending",
@@ -929,6 +933,7 @@ export async function runReadAgentInProcess(
       model: member.model,
       thinking: member.thinking,
       modelSlot,
+      ...memberPresetFields(member),
       color: member.color,
       requestedBy: member.requestedBy,
       initialPrompt: member.prompt || prompt,
@@ -944,6 +949,7 @@ export async function runReadAgentInProcess(
       model: member.model,
       thinking: member.thinking,
       modelSlot,
+      ...memberPresetFields(member),
       initialPrompt: member.prompt || prompt,
       ...reportMetadata,
     };
@@ -1311,6 +1317,9 @@ export async function runReadAgentInProcess(
           completedAt,
           ...(member.parentLifecycleRunId ? { parentLifecycleRunId: member.parentLifecycleRunId } : {}),
           ...(modelSlot ? { modelSlot } : {}),
+          ...(member.model ? { model: member.model } : {}),
+          ...(member.thinking ? { thinking: member.thinking } : {}),
+          ...memberPresetFields(member),
           entries: recordedUsageEntries(entries),
         },
       };
@@ -1772,6 +1781,7 @@ export async function runReadAgentInProcess(
         model: member.model,
         thinking: member.thinking,
         modelSlot,
+        ...memberPresetFields(member),
         color: "red",
         requestedBy: member.requestedBy,
         initialPrompt: member.prompt || prompt,
@@ -1787,6 +1797,7 @@ export async function runReadAgentInProcess(
         model: member.model,
         thinking: member.thinking,
         modelSlot,
+        ...memberPresetFields(member),
         initialPrompt: member.prompt || prompt,
         ...failureReportMetadata,
       };

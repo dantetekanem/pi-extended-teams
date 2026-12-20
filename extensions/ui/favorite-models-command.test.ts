@@ -473,3 +473,173 @@ describe("/agents-favorite-models", () => {
     expect(fs.existsSync(globalSettingsPath(homeDir))).toBe(false);
   });
 });
+
+describe("/agents-favorite-models presets", () => {
+  const LEFT = "\x1b[D";
+  const RIGHT = "\x1b[C";
+  const UP = "\x1b[A";
+  const DOWN = "\x1b[B";
+
+  function writeSettings(raw: unknown): void {
+    const file = globalSettingsPath(homeDir);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(raw));
+  }
+
+  const saved = () => JSON.parse(fs.readFileSync(globalSettingsPath(homeDir), "utf-8"));
+
+  async function openPicker(drive: (component: any) => void, models = [
+    { provider: "provider", id: "model", reasoning: true },
+    { provider: "provider", id: "other", reasoning: true },
+  ]) {
+    const { commands, ctx } = setupCommand();
+    ctx.modelRegistry.getAvailable.mockResolvedValue(models);
+    // The command reports thrown errors as notifications; rethrow assertion failures from the drive.
+    let failure: unknown;
+    const custom = vi.fn(async (factory: any) => {
+      try {
+        drive(factory({ requestRender: vi.fn(), terminal: { rows: 40 } }, testTheme(), {}, vi.fn()));
+      } catch (error) {
+        failure = error;
+      }
+    });
+    await commands.get("agents-favorite-models").handler("", { ...ctx, mode: "tui", ui: { ...ctx.ui, custom } });
+    if (failure) throw failure;
+    expect(custom).toHaveBeenCalledOnce();
+    expect(ctx.ui.notify).not.toHaveBeenCalled();
+    return ctx;
+  }
+
+  it("creates a preset from the presets column without touching base favorites", async () => {
+    writeSettings({ favoriteModels: { "read-review": { model: "provider/model", thinking: "high" } } });
+    await openPicker(component => {
+      const initial = component.render(220).join("\n");
+      expect(initial).toContain("Presets: none configured");
+      expect(initial).toContain("Editing base favorites.");
+      component.handleInput(LEFT);
+      component.handleInput(DOWN); // economy
+      component.handleInput(DOWN); // balanced
+      component.handleInput(DOWN); // quality
+      component.handleInput(UP); // balanced
+      expect(saved()).not.toHaveProperty("presets");
+      expect(component.render(220).join("\n")).toContain("Editing preset balanced · not defined yet");
+      component.handleInput(RIGHT); // slots
+      component.handleInput(RIGHT); // models
+      component.handleInput(DOWN);
+      expect(saved().presets).toEqual({
+        balanced: { favoriteModels: { "read-collect": { model: "provider/model", thinking: "high" } } },
+      });
+      const rendered = component.render(220).join("\n");
+      expect(rendered).toContain("Presets: auto · default balanced");
+      expect(rendered).toContain("› balanced ●");
+    });
+    expect(saved().favoriteModels).toEqual({ "read-review": { model: "provider/model", thinking: "high" } });
+  });
+
+  it("shows inherited tiers, overrides them in the preset, and reverts with delete", async () => {
+    writeSettings({
+      favoriteModels: { "read-collect": { model: "provider/model", thinking: "high" } },
+      presets: {
+        economy: { favoriteModels: { "read-review": { model: "provider/other", thinking: "low" } } },
+        quality: { extends: "economy", favoriteModels: {} },
+      },
+    });
+    await openPicker(component => {
+      component.handleInput(LEFT);
+      for (let index = 0; index < 3; index++) component.handleInput(DOWN); // quality
+      component.handleInput(RIGHT); // slots
+      let rendered = component.render(220).join("\n");
+      expect(rendered).toContain("Editing preset quality (extends economy)");
+      expect(rendered).toContain("read-collect  ↳ provider/model · high");
+      expect(rendered).toContain("read-review  ↳ provider/other · low");
+      expect(rendered).toContain("Selected read-collect: provider/model · high (inherited)");
+
+      component.handleInput(RIGHT); // models
+      component.handleInput(RIGHT); // thinking
+      component.handleInput(UP); // high -> medium creates an override from the inherited model
+      expect(saved().presets.quality.favoriteModels).toEqual({
+        "read-collect": { model: "provider/model", thinking: "medium" },
+      });
+      rendered = component.render(220).join("\n");
+      expect(rendered).toContain("read-collect  provider/model · medium");
+
+      component.handleInput("\x1b[3~");
+      expect(saved().presets.quality).toEqual({ extends: "economy", favoriteModels: {} });
+      expect(component.render(220).join("\n")).toContain("read-collect  ↳ provider/model · high");
+    });
+    expect(saved().favoriteModels).toEqual({ "read-collect": { model: "provider/model", thinking: "high" } });
+    expect(saved().presets.economy.favoriteModels).toEqual({ "read-review": { model: "provider/other", thinking: "low" } });
+  });
+
+  it("does not create an override when thinking is already at the end of an inherited tier", async () => {
+    writeSettings({
+      favoriteModels: { "read-collect": { model: "provider/model", thinking: "high" } },
+      presets: { economy: { favoriteModels: {} } },
+    });
+    await openPicker(component => {
+      component.handleInput(LEFT);
+      component.handleInput(DOWN); // economy
+      component.handleInput(RIGHT);
+      component.handleInput(RIGHT);
+      component.handleInput(RIGHT); // thinking
+      component.handleInput(DOWN); // high is the last supported level
+      expect(saved().presets.economy.favoriteModels).toEqual({});
+    });
+  });
+
+  it("keeps a base harness tier locked inside presets", async () => {
+    writeSettings({
+      favoriteModels: { "read-collect": { harness: "opus" } },
+      presets: { economy: { favoriteModels: {} } },
+    });
+    await openPicker(component => {
+      component.handleInput(LEFT);
+      component.handleInput(DOWN); // economy
+      component.handleInput(RIGHT);
+      component.handleInput(RIGHT); // models
+      component.handleInput(DOWN);
+      const rendered = component.render(220).join("\n");
+      expect(rendered).toContain("read-collect is bound to an external harness in the base favorites");
+      expect(rendered).toContain("read-collect  (base) harness opus");
+      expect(saved().presets.economy.favoriteModels).toEqual({});
+    });
+  });
+
+  it("returns to base favorites and still edits them after visiting a preset", async () => {
+    writeSettings({ presets: { economy: { favoriteModels: {} } } });
+    await openPicker(component => {
+      component.handleInput(LEFT);
+      component.handleInput(DOWN);
+      component.handleInput(UP); // back to base
+      component.handleInput(RIGHT);
+      component.handleInput(RIGHT);
+      component.handleInput(DOWN);
+      expect(component.render(220).join("\n")).toContain("Editing base favorites (inherited by every preset).");
+    });
+    expect(saved().favoriteModels).toEqual({ "read-collect": { model: "provider/model", thinking: "high" } });
+    expect(saved().presets.economy.favoriteModels).toEqual({});
+  });
+
+  it("sets, clears, and lists preset tiers from the text command", async () => {
+    const { commands, ctx } = setupCommand();
+    const command = commands.get("agents-favorite-models");
+
+    await command.handler("set read-collect provider/model high --preset quality", ctx);
+    expect(ctx.ui.notify).toHaveBeenLastCalledWith("Set read-collect in preset quality to provider/model · high.", "info");
+    expect(saved().presets.quality.favoriteModels).toEqual({ "read-collect": { model: "provider/model", thinking: "high" } });
+    expect(saved().favoriteModels ?? {}).toEqual({});
+
+    await command.handler("", ctx);
+    expect(ctx.ui.notify).toHaveBeenLastCalledWith(
+      expect.stringContaining("- quality: read-collect provider/model · high"),
+      "info",
+    );
+
+    await command.handler("clear --preset=quality read-collect", ctx);
+    expect(ctx.ui.notify).toHaveBeenLastCalledWith("Cleared read-collect in preset quality.", "info");
+    expect(saved().presets.quality.favoriteModels).toEqual({});
+
+    await command.handler("set read-collect provider/model high --preset fast", ctx);
+    expect(ctx.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining('Unknown preset "fast"'), "warning");
+  });
+});

@@ -1283,7 +1283,8 @@ describe("in-process read agent tool wiring", () => {
       else {
         expect(getEntries).toHaveBeenCalledOnce();
         expect(telemetry).toEqual({ schemaVersion: 1, agentName: "reader", role: "read", startedAt,
-          completedAt: expect.any(Number), parentLifecycleRunId: "parent-run", modelSlot: "read-review", entries: [
+          completedAt: expect.any(Number), parentLifecycleRunId: "parent-run", modelSlot: "read-review",
+          model: "provider/model", thinking: "high", entries: [
             { id: "assistant-1", type: "message", message: { role: "assistant", provider: "p", model: "observed-first", usage: { cost: { total: 1 } } } },
             { id: "abort-usage", type: "usage", kind: "cache-warm", provider: "p", model: "observed-late", usage: { cost: { total: 2 } } },
           ] });
@@ -1854,6 +1855,36 @@ describe("in-process read agent tool wiring", () => {
     await vi.waitFor(() => expect(releaseAllClaimsForAgent).toHaveBeenCalledWith("team", "reader"));
     expect(find).toHaveBeenCalledWith("fireworks", "fireworks:accounts/fireworks/routers/glm-5p3-fast");
     await run;
+  });
+
+  it("validates against the admitted preset and propagates its attribution to state, reports and telemetry", async () => {
+    writeFavoriteLevels({
+      presetMode: "manual",
+      defaultPreset: "economy",
+      presets: {
+        economy: { favoriteModels: { "reading-default": { model: "cheap/reviewer", thinking: "low" } } },
+        quality: { favoriteModels: { "reading-default": { model: "strong/reviewer", thinking: "xhigh" } } },
+      },
+    });
+    const preset = { preset: "quality", presetSource: "auto", initialPreset: "balanced", escalationReason: "security" };
+    await expect(runReadAgentInProcess("team", { ...fixtureMember("stale"), ...preset }, "inspect", {}, makeRunOptions()))
+      .rejects.toThrow(/must use configured level/);
+
+    const session = makeSession();
+    piMocks.createAgentSession.mockResolvedValue({ session });
+    const member = { ...fixtureMember("reader"), model: "strong/reviewer", thinking: "xhigh" as const, ...preset };
+    writeTeamConfig("team", member);
+    const options = makeRunOptions();
+    let live: RunningReadAgent | undefined;
+    session.prompt.mockImplementation(async () => { live = { ...options.runningReadAgents.get("team:reader")! }; });
+    await runReadAgentInProcess("team", member, "inspect", {
+      modelRegistry: { find: () => ({ provider: "strong", id: "reviewer" }) },
+    }, options);
+
+    expect(live).toMatchObject({ model: "strong/reviewer", thinking: "xhigh", ...preset });
+    expect(options.rememberCompletedAgentReport).toHaveBeenCalledWith("team", expect.objectContaining(preset));
+    const [event] = await listTeamReportEvents("team");
+    expect(event).toMatchObject({ model: "strong/reviewer", thinking: "xhigh", ...preset, metadata: preset });
   });
 
   it("stops heartbeating when lifecycle teardown is refused by an unreadable fence", async () => {

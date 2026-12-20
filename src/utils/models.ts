@@ -55,6 +55,14 @@ export interface Member {
   category?: string;
   /** Optional favorite model slot selected at spawn time. */
   modelSlot?: string;
+  /** Admitted model preset (economy|balanced|quality|critical); absent for legacy favorites. */
+  preset?: string;
+  /** How the preset was chosen: "auto" | "manual" | "default". */
+  presetSource?: string;
+  /** Preset selected before escalation, when it differs or was recorded at admission. */
+  initialPreset?: string;
+  /** Short escalation reason code. */
+  escalationReason?: string;
   /** Agent that requested this read helper; final reports are delivered there. */
   requestedBy?: string;
   /** Marks extension-managed helper agents with special delivery/cleanup semantics. */
@@ -125,6 +133,10 @@ export interface TeamReportEvent {
   model?: string;
   thinking?: string;
   modelSlot?: string;
+  preset?: string;
+  presetSource?: string;
+  initialPreset?: string;
+  escalationReason?: string;
   color?: string;
   requestedBy?: string;
   source: "read-agent" | "write-agent" | "lead-inbox" | "tool" | "workflow" | "external-harness";

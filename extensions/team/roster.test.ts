@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
-import { buildRoster, requireWriteAgentTeam } from "./roster.js";
+import { buildRoster, formatPeerPlan, requireWriteAgentTeam } from "./roster.js";
 import * as teams from "../../src/utils/teams.js";
 import * as tasks from "../../src/utils/tasks.js";
 import * as claims from "../../src/utils/claims.js";
@@ -22,6 +22,21 @@ function member(name: string, overrides: Partial<Member> = {}): Member {
     ...overrides,
   };
 }
+
+describe("peer plan formatting", () => {
+  it("keeps coordination routing without repeating agent assignments", () => {
+    const plan = formatPeerPlan("team-lead", [
+      { name: "reader", modelSlot: "read-review" },
+      { name: "reader", modelSlot: "read-critical" },
+      { name: "writer", modelSlot: "write-feature" },
+    ]);
+
+    expect(plan).toContain("Coordinator: team-lead");
+    expect(plan).toContain("- reader (read-critical)");
+    expect(plan).toContain("- writer (write-feature)");
+    expect(plan.match(/- reader/g)).toHaveLength(1);
+  });
+});
 
 describe("write-agent authorization", () => {
   afterEach(() => {

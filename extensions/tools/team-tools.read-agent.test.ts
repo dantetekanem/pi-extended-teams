@@ -407,6 +407,34 @@ describe("public agent spawn tools", () => {
     else expect(mode === "swarm" ? response.details.spawned[0].mode : response.details.mode).toBe("external-harness");
   });
 
+  it("routes explicitly selected native agy roles and grouped swarms without a Herdr pane or a Pi fallback", async () => {
+    vi.stubEnv("HERDR_ENV", "");
+    vi.spyOn(externalProfiles, "resolveExternalHarness").mockReturnValue({ name: "native-agy", kind: "agy", command: "/bin/agy", args: ["--model", "gemini-4-neon", "--effort", "xhigh"], instructions: "" });
+    writeGlobalSettings({ favoriteModels: { "read-analyze": { harness: "native-agy" }, "write-system": { harness: "native-agy" } } });
+    const external = vi.fn(async (_team: string, _member: Member) => {});
+    const harness = registerTools({ runExternalAgent: external });
+    const ctx = makeCtx();
+    const spawn = (name: string, params: object) => harness.tools.get(name)!.execute(name, params, new AbortController().signal, undefined, ctx);
+    await spawn("spawn_agent", { name: "first", prompt: "Read the fixture", model_slot: "read-analyze" });
+    await spawn("spawn_swarm_agents", { agents: [{ name: "second", prompt: "Edit the fixture", model_slot: "write-system" }], completion_group: { delivery: "all-settled" } });
+    expect(external.mock.calls.map(([, member]) => [member.name, member.role, member.externalHarness?.kind, !!member.completionGroup])).toEqual([
+      ["first", "read", "agy", false], ["second", "write", "agy", true],
+    ]);
+    expect(harness.runReadAgentInProcess).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, "different-profile"])("refuses a changed native projection without starting a Pi child (%s)", async replacement => {
+    vi.stubEnv("PI_TEAMS_AGY_SLOTS", JSON.stringify({ "read-analyze": { model: "gemini-4-neon", effort: "xhigh" } }));
+    writeGlobalSettings({ favoriteModels: { "read-analyze": replacement ? { harness: replacement } : { model: "provider/model", thinking: "high" } } });
+    const resolved = vi.spyOn(externalProfiles, "resolveExternalHarness").mockReturnValue({ name: "different-profile", kind: "agy", command: "/bin/agy", args: ["--model", "gemini-4-neon", "--effort", "high"], instructions: "" });
+    const external = vi.fn(async () => {});
+    const harness = registerTools({ runExternalAgent: external });
+    await expect(harness.tools.get("spawn_agent")!.execute("changed", { name: "reader", prompt: "Inspect", model_slot: "read-analyze" }, new AbortController().signal, undefined, makeCtx())).rejects.toThrow(/saved binding; no fallback/);
+    expect(external).not.toHaveBeenCalled();
+    expect(harness.runReadAgentInProcess).not.toHaveBeenCalled();
+    expect(resolved).toHaveBeenCalledTimes(replacement ? 1 : 0);
+  });
+
   it("keeps external runs in role capacity and preserves queued profile selection", async () => {
     externalProfile(); writeGlobalSettings({ favoriteModels: { "read-review": { harness: "claude-review" } }, readAgents: { maxConcurrent: 1, queueOverflow: true } });
     const finishes = new Map<string, () => Promise<void>>();
@@ -619,13 +647,17 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
     const [, firstMember, firstPrompt] = harness.runReadAgentInProcess.mock.calls[0];
     expect(firstMember.prompt).toBe("Read API contracts in src/api");
     expect(firstMember.peerPlan).toContain(secondName);
-    expect(firstPrompt).toContain("Read callers in src/client; depends on api-reader");
+    expect(firstPrompt).toContain("Read API contracts in src/api");
+    expect(firstPrompt.match(/Read API contracts in src\/api/g)).toHaveLength(1);
+    expect(firstPrompt).not.toContain("Read callers in src/client; depends on api-reader");
     expect(firstPrompt).toContain("api-reader");
     harness.completions.get("api-reader")!();
     await vi.waitFor(() => expect(harness.runReadAgentInProcess).toHaveBeenCalledTimes(2));
     const [, secondMember, secondPrompt] = harness.runReadAgentInProcess.mock.calls[1];
     expect(secondMember.peerPlan).toBe(firstMember.peerPlan);
     expect(secondPrompt).toContain(firstMember.peerPlan!);
+    expect(secondPrompt).toContain("Read callers in src/client; depends on api-reader");
+    expect(secondPrompt).not.toContain("Read API contracts in src/api");
   });
 
   it("rejects duplicate canonical peer names before starting a batch", async () => {

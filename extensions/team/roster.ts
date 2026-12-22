@@ -14,12 +14,9 @@ import { listLifecycleTombstones } from "../../src/utils/lifecycle-tombstone";
 type RosterTask = Pick<TaskFile, "id" | "subject" | "status">;
 
 const peerPlanTemplate = fs.readFileSync(path.join(__dirname, "../prompts/peer-plan.md"), "utf8");
-export function formatPeerPlan(coordinator: string, peers: Array<{ name: string; prompt?: string; modelSlot?: string }>): string {
+export function formatPeerPlan(coordinator: string, peers: Array<{ name: string; modelSlot?: string }>): string {
   const uniquePeers = new Map(peers.map(peer => [peer.name, peer]));
-  const assignments = [...uniquePeers.values()].map(peer => {
-    const summary = (peer.prompt || "").replace(/\s+/g, " ").trim();
-    return `- ${peer.name} (${peer.modelSlot || "assigned agent"}): ${summary.slice(0, 400)}${summary.length > 400 ? " [excerpt shortened]" : ""}`;
-  }).join("\n");
+  const assignments = [...uniquePeers.values()].map(peer => `- ${peer.name} (${peer.modelSlot || "assigned agent"})`).join("\n");
   return peerPlanTemplate.replace("{{coordinator}}", () => coordinator).replace("{{assignments}}", () => assignments).trim();
 }
 

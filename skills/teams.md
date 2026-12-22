@@ -194,7 +194,7 @@ Scope and retention are inherited unless overridden; old decisions are not reaut
 
 ## Context handoff contract
 
-Agents start in isolated sessions with their mission and a compact planned-peer snapshot. A batch snapshot includes all planned names, tiers, and the first 400 characters of each assignment, including queued peers. Put responsibility, file boundaries, and dependencies first; the snapshot is not proof of liveness or a substitute for the full handoff. A short prompt is not automatically a good prompt: omit irrelevant history, but include the intent and prior state needed to avoid repeating work or violating a decision.
+Agents start in isolated sessions with their mission and a compact planned-peer snapshot. A batch snapshot includes planned names and tiers, including queued peers, but not their briefs. Put relevant dependencies, file boundaries and safety constraints in the recipient’s own assignment. The snapshot is not proof of liveness. A short prompt is not automatically a good prompt: omit irrelevant history, but include the intent and prior state needed to avoid repeating work or violating a decision.
 
 Before writing the mission, make a context-selection pass over the active request and session:
 

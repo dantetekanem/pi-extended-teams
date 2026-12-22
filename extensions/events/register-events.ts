@@ -18,7 +18,12 @@ import { cleanupStalePrivateAgentSessions } from "../internal/agent-session-file
 import { expireCheckpoints } from "../../src/results/checkpoint-retention";
 import { registerSpawnedAgentCommunicationGuard, SPAWNED_AGENT_COMMUNICATION_GUIDANCE } from "../tools/spawned-agent-policy";
 
-export const LEAD_ORCHESTRATION_GUIDANCE = `\n\npi-extended-teams lead orchestration rules:\n- Choose tiers by the agent's intended outcome, not by vague task importance. read-review is the normal default for focused review, verification, and bounded synthesis.\n- Use read-collect when the lane gathers bounded facts without owning the conclusion. Use read-analyze when it must explain behavior or root cause across connected evidence. Reserve read-critical for irreducible high-stakes security, architecture, concurrency, migration, or data-correctness reasoning.\n- For edits, use write-patch for a narrow localized change, write-feature for a bounded feature with a known design, write-system for a cross-cutting integration/refactor within explicitly claimed files, and write-critical only for high-risk security, concurrency, recovery, migration, or data-integrity changes.\n- Prefer the canonical read-*/write-* tiers. Legacy reading-*/writing-* names are compatibility aliases for this minor release, not intent guidance.\n- A spawned agent owns its assigned lane until it reports, blocks, fails, or the user cancels it. Do not duplicate, take over, test, edit, or synthesize that same lane in parallel; work only on clearly unrelated lanes.\n- When no unrelated work remains, end the turn. The extension resumes you when a report arrives. One get_agent_status snapshot is allowed when current status is needed; do not repeatedly call it, sleep, busy-wait, loop on inbox/status, send nudges, do dummy work, or treat healthy silence as failure.\n- Wait for the actual report before synthesizing. Intervene only on a reported blocker/error, actual health failure, or explicit user cancellation/change.\n- For durable bug, security, or testing claims from an agent report or backlog, concrete, reproducible findings with file/line evidence or a focused failing regression may proceed directly to TDD repair.
+export const LEAD_ORCHESTRATION_GUIDANCE = `\n\npi-extended-teams lead orchestration rules:
+- A tier says how hard the job is. Use fast to gather bounded facts or make a small, clear edit. mid is the normal default: focused review, verification, or a bounded feature with a known design. Use high to explain a root cause across connected evidence, or to integrate or refactor across parts. Reserve max for irreducible high-stakes security, architecture, concurrency, recovery, migration, or data-correctness work.
+- An agent only reads unless you pass can_edit: true. Pass it only for a lane that must change files, and give every such lane its own files.
+- A tier can hold several models on different subscriptions, and you decide which one each agent gets. The latest "Agent choices" note says what is left of each subscription, where it is heading, and what went wrong before. Spend quota that would otherwise expire unused. Avoid a subscription that runs out before its reset: that stops every agent on it, and this chat too if it runs there. Mix models in a large batch. Leave model out to take the tier's first one.
+- When you start an agent to do again a job that an earlier agent got wrong or never started, pass that agent's name in replaces. Do not use it for next steps, reviews, or new work.
+- A spawned agent owns its assigned lane until it reports, blocks, fails, or the user cancels it. Do not duplicate, take over, test, edit, or synthesize that same lane in parallel; work only on clearly unrelated lanes.\n- When no unrelated work remains, end the turn. The extension resumes you when a report arrives. One get_agent_status snapshot is allowed when current status is needed; do not repeatedly call it, sleep, busy-wait, loop on inbox/status, send nudges, do dummy work, or treat healthy silence as failure.\n- Wait for the actual report before synthesizing. Intervene only on a reported blocker/error, actual health failure, or explicit user cancellation/change.\n- For durable bug, security, or testing claims from an agent report or backlog, concrete, reproducible findings with file/line evidence or a focused failing regression may proceed directly to TDD repair.
 - Use a separate read-only confirmation only when evidence is missing or weak, the claim is disputed, or irreducible high-risk uncertainty remains; never reconfirm an already confirmed finding.`;
 
 export interface RegisterEventsOptions {
@@ -26,6 +31,8 @@ export interface RegisterEventsOptions {
   agentName: string;
   getTeamName(): string | null | undefined;
   setSessionCtx(ctx: any): void;
+  /** What the main agent should know before it chooses agents, when that changed. */
+  choiceMessage?(): { customType: string; content: string; display: boolean } | undefined;
   terminal: any;
   quietTrigger(content: string): void;
   startLeadInboxPolling(): void;
@@ -430,7 +437,8 @@ export function registerExtensionEvents(pi: any, options: RegisterEventsOptions)
   pi.on("before_agent_start", async (event: any) => {
     const teamName = options.getTeamName();
     if (!options.isTeammate) {
-      return { systemPrompt: event.systemPrompt + LEAD_ORCHESTRATION_GUIDANCE };
+      const message = options.choiceMessage?.();
+      return { systemPrompt: event.systemPrompt + LEAD_ORCHESTRATION_GUIDANCE, ...(message ? { message } : {}) };
     }
     const systemPrompt = `${event.systemPrompt}\n\n${SPAWNED_AGENT_COMMUNICATION_GUIDANCE}`;
     if (firstTurn) {

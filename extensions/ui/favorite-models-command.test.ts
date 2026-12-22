@@ -42,6 +42,19 @@ afterEach(() => {
 });
 
 describe("/agents-favorite-models", () => {
+  it("points to the tiers screen once a tier is saved, and changes nothing", async () => {
+    const file = globalSettingsPath(homeDir);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ tiers: { mid: [{ name: "one", model: "provider/model", thinking: "high" }] } }));
+    const before = fs.readFileSync(file, "utf8");
+    const { commands, ctx } = setupCommand();
+    await commands.get("agents-favorite-models").handler("", ctx);
+    expect(ctx.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("one  provider/model · high"), "info");
+    await commands.get("agents-favorite-models").handler("set read-review provider/model low", ctx);
+    expect(ctx.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("/agents-tiers"), "warning");
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+  });
+
   it.each(["text", "tui"])("resolves a valid fallback profile in %s output using its tier", async mode => {
     const file = globalSettingsPath(homeDir);
     fs.mkdirSync(path.dirname(file), { recursive: true });

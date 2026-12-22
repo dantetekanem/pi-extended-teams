@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { agyBinding } from "./agy-profile";
+import { tierOfSlot } from "../choice/tiers";
 import {
   FAVORITE_MODEL_SLOTS,
   globalSettingsPath,
@@ -39,7 +40,7 @@ export function resolveExternalHarness(
   options: { homeDir?: string; env?: NodeJS.ProcessEnv; modelSlot?: FavoriteModelSlot } = {},
 ): ExternalHarnessProfile {
   if (typeof name !== "string" || !name.trim()) throw new Error("External harness profile name is required.");
-  const file = globalSettingsPath(options.homeDir ?? os.homedir());
+  const file = globalSettingsPath(options.homeDir);
   let settings: unknown;
   try {
     settings = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -81,7 +82,8 @@ export function resolveExternalHarness(
     }
     const global = loadSettings({ homeDir: options.homeDir });
     const slot = normalizeFavoriteModelSlot(options.modelSlot);
-    if (!slot || global.favoriteModels[slot]?.harness !== name) {
+    const tier = tierOfSlot(slot);
+    if (!slot || (global.favoriteModels[slot]?.harness !== name && !(tier && global.tiers[tier].some(model => model.harness === name)))) {
       throw new Error("Native fallback must use the tier bound to this harness.");
     }
     const lowerSlot = FAVORITE_MODEL_SLOTS[FAVORITE_MODEL_SLOTS.indexOf(slot) - 1];

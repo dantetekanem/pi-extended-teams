@@ -35,9 +35,24 @@ The supported Herdr kinds are `claude`, `opencode`, `amp`, and `codex`. Antigrav
 
 Your CLI's existing configuration remains in control when an option is omitted. There is no silent translation from Pi model or thinking tiers to external model or effort settings. For Claude Code 2.1.311, local help documented `--model`, `--effort` (`low`, `medium`, `high`, `xhigh`, `max`), `--permission-mode`, and `--settings`; check your installed version before using them. If you need custom settings JSON or permissions, consult its current help and pass only the native flags you choose. The extension does not add permission-bypass flags automatically. No argument contract for OpenCode, Amp, or Codex was verified in that development environment.
 
-## Bind a profile to a tier
+## Add a profile to a tier
 
-Set `harness` on that tier in the same global settings file, using an existing profile name:
+`/agents-tiers` lists every profile next to your Pi models. Or add it in the same global settings file:
+
+```json
+"tiers": {
+  "fast": [
+    { "model": "openai-codex/gpt-6-luna", "thinking": "high" },
+    { "harness": "claude-haiku" }
+  ]
+}
+```
+
+The main agent picks a profile by the short name of its model, such as `haiku`, or by an explicit `"name"`. The first entry is used when it names none. A saved tier replaces the older one-model settings below for that tier.
+
+### One profile for a slot
+
+Set `harness` on a slot, using an existing profile name:
 
 ```json
 "favoriteModels": {
@@ -101,12 +116,13 @@ After configuring the binding above, select its tier:
 ```text
 spawn_agent({
   name: "external-review",
-  model_slot: "write-critical",
+  tier: "max",
+  can_edit: true,
   prompt: "Review src/parser.ts for correctness. Do not edit. Cite concrete evidence."
 })
 ```
 
-`model_slot` still selects the work and read/write role; the external CLI owns its model and effort. Swarm defaults, individual swarm agents, and nested read helpers also select only `model_slot`. An opted-in native writer's read helper uses its read tier's configured binding and reports to the exact writer run that spawned it.
+`tier` and `can_edit` still select the work and what the agent may change; the external CLI owns its model and effort. Swarm defaults and individual swarm agents work the same way. Nested read helpers pass only `tier` and use its first model. An opted-in native writer's read helper uses its read tier's configured binding and reports to the exact writer run that spawned it.
 
 The agent appears in the existing activity view. In a Herdr pane, press `h` to focus it. Pi does not mirror its transcript, tool activity, token usage, or cost. Messages and Escape interrupts are forwarded through Herdr; acceptance by Herdr does not prove the harness consumed them or interrupted its current command. The harness may require its own approval or login; the extension never answers those prompts automatically.
 

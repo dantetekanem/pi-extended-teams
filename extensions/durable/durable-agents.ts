@@ -11,10 +11,10 @@ import type {
   DurableAgentRuntime,
   DurableAgentStatus,
 } from "../../src/durable/agent-runtime";
+import { isTier, slotFor, TIERS } from "../../src/choice/tiers";
 import { parseQualifiedModel } from "../../src/utils/model-resolution";
 import { sanitizeName } from "../../src/utils/paths";
 import {
-  ACCEPTED_FAVORITE_MODEL_SLOTS,
   loadSettings,
   normalizeFavoriteModelSlot,
   resolveModel,
@@ -66,10 +66,8 @@ const parameters = Type.Object({
   action: StringEnum(["spawn", "send", "interrupt", "stop", "status"] as const, { description: "What to do." }),
   name: Type.Optional(Type.String({ description: "The agent. Required for every action except status." })),
   prompt: Type.Optional(Type.String({ description: "spawn: the assignment, relevant context and evidence, constraints, and report shape." })),
-  model_slot: Type.Optional(StringEnum(ACCEPTED_FAVORITE_MODEL_SLOTS, {
-    description: "spawn: intent tier. read-* tiers get read and bash; write-* tiers add edit and write. Unconfigured tiers inherit the lead model and thinking.",
-    default: "read-review",
-  })),
+  tier: Type.Optional(StringEnum(TIERS, { description: "spawn: how hard the job is. A tier with no model uses the lead's model and thinking.", default: "mid" })),
+  can_edit: Type.Optional(Type.Boolean({ description: "spawn: adds edit and write to read and bash.", default: false })),
   cwd: Type.Optional(Type.String({ description: "spawn: working directory. Defaults to the lead session cwd." })),
   message: Type.Optional(Type.String({ description: "send: the message." })),
   steer: Type.Optional(Type.Boolean({ description: "send: join the agent's current work instead of queueing after its current answer." })),
@@ -77,7 +75,7 @@ const parameters = Type.Object({
 
 const description = [
   "Experimental. Run agents on Pi Durable that survive Pi restarts and crashes.",
-  "Actions: spawn (name, prompt, model_slot, optional cwd); send (name, message; steer: true joins the agent's current work, otherwise the message queues after its current answer); interrupt (name: abort its running tool calls, it keeps working); stop (name: abort its work and refuse new messages); status.",
+  "Actions: spawn (name, prompt, tier, optional can_edit and cwd); send (name, message; steer: true joins the agent's current work, otherwise the message queues after its current answer); interrupt (name: abort its running tool calls, it keeps working); stop (name: abort its work and refuse new messages); status.",
   "Every answer arrives automatically as a report message, so end your turn instead of polling. If Pi stops, reopening this session continues unfinished work.",
   "Agents see AGENTS.md and skills, but not Pi extensions, team tools, file claims, checks, or completion groups; use spawn_agent when you need those.",
 ].join(" ");
@@ -172,8 +170,15 @@ function projectContextExtension(
   });
 }
 
+/** The slot a tier and `can_edit` name. The older `model_slot` still works for calls already in a session. */
+function requestedSlot(params: any): unknown {
+  if (params.tier === undefined) return params.model_slot ?? slotFor("mid", params.can_edit === true);
+  if (!isTier(params.tier)) throw new Error(`Unknown tier ${String(params.tier)}. Use one of: ${TIERS.join(", ")}.`);
+  return slotFor(params.tier, params.can_edit === true);
+}
+
 function resolveLevel(modelSlot: unknown, cwd: string, ctx: any, pi: any) {
-  const slot = normalizeFavoriteModelSlot(modelSlot ?? "read-review");
+  const slot = normalizeFavoriteModelSlot(modelSlot);
   if (!slot) throw new Error(`Unknown model_slot ${String(modelSlot)}.`);
   const role = roleForFavoriteModelSlot(slot);
   const resolved = resolveModel(loadSettings({ projectDir: cwd }), {
@@ -388,7 +393,7 @@ export function registerDurableAgents(pi: any, options: DurableAgentsOptions = {
           const name = required(params.name, "spawn needs a name.");
           const prompt = required(params.prompt, "spawn needs a prompt.");
           const cwd = params.cwd ?? toolCtx.cwd;
-          const level = resolveLevel(params.model_slot, cwd, toolCtx, pi);
+          const level = resolveLevel(requestedSlot(params), cwd, toolCtx, pi);
           const spawned = await runtime.spawn({
             name,
             role: level.role,

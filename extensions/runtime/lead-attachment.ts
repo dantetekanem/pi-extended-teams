@@ -8,6 +8,7 @@ import { publicTeamToolMetadata } from "../tools/public-team-tools";
 import { registerCoordinationTools, type CoordinationToolsOptions } from "../tools/coordination-tools";
 import { registerTaskRuntimeTools, type TaskRuntimeToolsOptions } from "../tools/task-runtime-tools";
 import { registerFavoriteModelsCommand } from "../ui/favorite-models-command";
+import { registerTiersCommand } from "../ui/tiers-command";
 import { registerExtensionsCommand } from "../ui/extensions-command";
 import { registerOnboardingCommand } from "../ui/onboarding-command";
 import { registerCheckpointsCommand } from "../ui/checkpoints-command";
@@ -68,6 +69,7 @@ export function registerLeadAttachment(pi: ExtensionAPI, createOwner: () => Team
   });
   registerAgentReportRenderer(pi);
   registerFavoriteModelsCommand(pi);
+  registerTiersCommand(pi);
   registerExtensionsCommand(pi);
   registerOnboardingCommand(pi);
   registerCheckpointsCommand(pi);

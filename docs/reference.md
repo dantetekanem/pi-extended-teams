@@ -2,30 +2,84 @@
 
 Setup, controls, and orchestration contracts for [pi-extended-teams](../README.md).
 
-## Intent tiers
+## Tiers
 
-Every public spawn requires `model_slot`. Configured favorites take priority; unset tiers inherit the current lead model and thinking level. Direct `role`, `model`, and `thinking` spawn fields are not supported.
+A tier says how hard the job is. Every public spawn takes one, and an agent only reads unless the spawn also passes `can_edit: true`.
 
-| Tier | Use it for |
-| --- | --- |
-| `read-collect` | Bounded facts, logs, inventories, or test output. |
-| `read-review` | Normal review, verification, and test-gap work. |
-| `read-analyze` | Root-cause analysis across connected evidence. |
-| `read-critical` | Rare high-stakes security, architecture, concurrency, migration, or data reasoning. |
-| `write-patch` | A narrow documentation, config, fixture, or bug fix. |
-| `write-feature` | A bounded feature with a known design. |
-| `write-system` | A cross-cutting integration or refactor inside claimed files. |
-| `write-critical` | Rare high-risk security, concurrency, recovery, migration, or data-integrity work. |
+| Tier | How hard the job is | With `can_edit: true` |
+| --- | --- | --- |
+| `fast` | Bounded facts, logs, inventories, or test output | A small, clear edit |
+| `mid` (default) | Focused review, verification, and test gaps | A bounded feature with a known design |
+| `high` | A root cause across connected evidence | An integration or refactor across parts |
+| `max` | Irreducible high-stakes security, architecture, or concurrency reasoning | High-risk security, concurrency, recovery, migration, or data-integrity work |
 
-`read-review` is the normal read default. Legacy tier names remain accepted for this minor release, but use canonical names in new prompts. Tiers identify the work; they do not guarantee a correct answer.
+A tier can hold several models, on different subscriptions or API keys. The main agent chooses one for each agent by its short name (`model: "haiku"`), or leaves `model` out to use the tier's first. A tier with no model uses the lead's model and thinking level. `role`, `thinking`, and raw model ids are not spawn fields.
+
+The older `model_slot` names (`read-review`, `write-feature`, and so on) still work for extensions and saved calls. They always use the tier's first model.
+
+### What the main agent is told
+
+Before it chooses, the main agent reads a short "Agent choices" note:
+
+```text
+Agent choices, for the next agents you spawn. You decide the tier and the model.
+
+Subscriptions:
+- Claude: 89% of the week left, resets in 44.2 h; at this pace 85% would go unused; 5-hour window 47% left.
+- OpenAI: 64% of the week left, resets in 4.2 days; at this pace 9% would go unused.
+
+Models by tier, first one used when you name none:
+- fast: luna (OpenAI), haiku (Claude)
+- high: astra (OpenAI), neon (Gemini)
+
+Limits:
+- haiku (outside Pi): no checks, repair, checkpoint, read helpers, or completion_group.
+
+From earlier choices:
+- Neon failed to start 4 times in a row (last 5 days ago). Before you use it again, test it with one agent.
+```
+
+The note is added to the end of the conversation, only when something in it changed, so the cached part of the prompt stays cached. Pi builds it from local files. No model is called, and no agent rereads a conversation. With one model per tier, no quota, and nothing learned, there is no note at all.
+
+"From earlier choices" holds at most three lines: models that fail to start, and models whose jobs are clearly done again more often than another's in the same tier. A job counts as done again when the main agent names the earlier agent in `replaces`.
+
+### Quota
+
+Quota is optional. `quota.command` is a command that prints what is left, and Pi runs it in the background at most every five minutes:
+
+```json
+{ "quota": { "command": ["hobkin", "usage", "--json"] } }
+```
+
+Without it, the note lists models and lessons only, which is what API keys need. A failing command never delays or blocks a spawn. It must print JSON in this shape, with `resetAt` in milliseconds or as an ISO date. Plan ids are `claude`, `openai`, `gemini`, and `antigravity-other`, and windows are `5h` and `7d`:
+
+```json
+{
+  "plans": [
+    {
+      "id": "claude",
+      "name": "Claude",
+      "at": "2026-12-22T16:44:12Z",
+      "windows": [
+        { "id": "5h", "leftPercent": 47, "resetAt": 1797964800000 },
+        { "id": "7d", "leftPercent": 89, "resetAt": 1798117200000 }
+      ]
+    }
+  ]
+}
+```
+
+### Saved choices
+
+Each finished agent adds one line to `~/.pi/agent/pi-extended-teams/choices/<month>.jsonl`: a random run id, tier, model, subscription, whether it could edit, start and end time, output tokens, how it ended, and the weekly quota before and after. Names, prompts, paths, and reports are never saved. The files are readable only by you, stay on this computer, and are never sent anywhere. Delete the folder to start over.
 
 ## Spawning and coordination
 
-Public read and edit agents run in separate in-process Pi sessions. A write tier selects edit work; it does not open a terminal pane. The terminal runtime remains available for existing integrations.
+Public read and edit agents run in separate in-process Pi sessions. `can_edit` allows edits; it does not open a terminal pane. The terminal runtime remains available for existing integrations.
 
 ```text
 spawn_swarm_agents({
-  defaults: { model_slot: "read-review" },
+  defaults: { tier: "mid" },
   agents: [
     { name: "correctness", prompt: "Review the diff for concrete correctness risks. Do not edit." },
     { name: "tests", prompt: "Find missing regression coverage with file and line evidence. Do not edit." }
@@ -40,13 +94,14 @@ Read agents are the default for independent questions. Keep cohesive implementat
 ```text
 spawn_agent({
   name: "recovery-fix",
-  model_slot: "write-critical",
+  tier: "max",
+  can_edit: true,
   allow_nested_read_agents: true,
   prompt: "In src/recovery.ts and test/recovery.test.ts, prevent cancelled jobs from resuming. Claim both files. Use read helpers to check cancellation paths, then report the fix and focused test results."
 })
 ```
 
-Only a depth-0 `write-feature` or `write-critical` agent with explicit opt-in receives nested spawn tools. Helpers use canonical `read-*` tiers, report to that parent, share its team and cwd, and cannot delegate further. `write-patch`, `write-system`, and read agents cannot spawn helpers. Global capacity still applies.
+Only a depth-0 `mid` or `max` agent that can edit, with explicit opt-in, receives nested spawn tools. Helpers use any tier, only read, report to that parent, share its team and cwd, and cannot delegate further. `fast` and `high` agents, and agents that only read, cannot spawn helpers. Global capacity still applies.
 
 ### Messages and context
 
@@ -110,10 +165,11 @@ These are Pi-recorded costs, not verified provider invoices. Missing usage, mode
 
 ## Configuration
 
-Global settings live at `~/.pi/agent/pi-extended-teams/settings.json`. Project overrides live at `.pi/pi-extended-teams.json`. Favorite tiers are global so the picker and spawning use the same choices.
+Global settings live at `~/.pi/agent/pi-extended-teams/settings.json`. Project overrides live at `.pi/pi-extended-teams.json`. Tiers and the quota command are global: a project cannot change them. Set `PI_EXTENDED_TEAMS_DIR` to keep the global settings and saved choices in another folder, such as while trying a new version.
 
 - `/pi-extended-teams-onboard` gives the current agent a read-only inventory of available models, favorite tiers, shared extensions, and package source. It recommends a setup, shows exact proposed changes, and explains updates. Nothing changes until approved. New installations show a startup notice; rerun onboarding when models or extensions change.
-- `/agents-favorite-models` configures tier models and thinking levels. Type to filter full provider/model names from any picker column. Changes save immediately; thinking choices follow the model's capabilities.
+- `/agents-tiers` chooses the models of each tier, their order, and their effort. Changes save immediately. `/agents-tiers status` shows what the main agent is told, plus the job sizes per tier that only you see.
+- `/agents-favorite-models` is the older screen with one model for each of eight slots. It applies until a tier is saved; after that it opens the tiers screen.
 - `/agents-extensions` chooses which observable loaded extensions spawned agents receive.
 
 Public spawns respect each role's concurrency limit. Enabled overflow queues accepted work; disabled overflow returns a capacity error. Quarantined requests stay fenced without blocking unrelated eligible work. Failed admissions attempt recipient notification and remain visible in status, up to 20 recent failures. The public queue and failure index are session-local, not restart-durable.
@@ -150,7 +206,7 @@ Durable agents run on [Pi Durable](https://earendil.com/posts/pi-durable/) inste
 
 After the next `/reload` or restart, the setting registers one lead tool, `durable_agents`:
 
-- `spawn` takes `name`, `prompt`, and `model_slot`, plus an optional `cwd`. Tiers resolve as they do for `spawn_agent`. Read tiers get `read` and `bash`; write tiers add `edit` and `write`.
+- `spawn` takes `name`, `prompt`, and `tier`, plus an optional `can_edit` and `cwd`. It uses the tier's first model. Agents get `read` and `bash`; `can_edit` adds `edit` and `write`.
 - `send` queues a message after the agent's current answer. With `steer: true`, the message joins the agent's current work instead.
 - `interrupt` aborts the agent's running tool calls, and the agent continues its turn. `stop` aborts its work and refuses new messages. If Pi exits before the abort finishes, the next open finishes it before any work runs.
 - `status` shows each agent's state (`working`, `queued`, `idle`, `stopping`, or `stopped`), running tools, open messages, and recorded cost.
@@ -189,7 +245,7 @@ Without checks, verification is `not-requested`; lead acceptance starts `pending
 ```text
 spawn_agent({
   name: "result-review",
-  model_slot: "read-review",
+  tier: "mid",
   prompt: "Review task outcomes without editing files.",
   checks: [{
     name: "result-contract",
@@ -224,7 +280,7 @@ Exhausted, declined, cancelled, or blocked repair preserves the reported outcome
 ```text
 spawn_swarm_agents({
   completion_group: { delivery: "all-settled" },
-  defaults: { model_slot: "read-review" },
+  defaults: { tier: "mid" },
   agents: [
     { name: "correctness", prompt: "Review correctness without editing." },
     { name: "tests", prompt: "Review test coverage without editing." }
@@ -261,7 +317,7 @@ Both preserved all ten finding/control pairs, pending acceptance, and the exact 
 ```text
 spawn_agent({
   name: "auth-review",
-  model_slot: "read-review",
+  tier: "mid",
   prompt: "Review auth and config. Report stable finding IDs, evidence and inspected source references.",
   checkpoint: { inputs: ["auth", "config"], retentionDays: 30 }
 })
@@ -272,7 +328,7 @@ Checkpoints preserve assignment, scoped source observations, author/run/tier, fi
 ```text
 spawn_agent({
   name: "auth-followup",
-  model_slot: "read-review",
+  tier: "mid",
   continue_from: "checkpoint:<saved hash>",
   prompt: "Recheck F1 and F2 after the tenant fix. Revalidate token-policy dependencies, including unchanged callers."
 })
@@ -315,7 +371,8 @@ pi.events.emit("pi-extended-teams:orchestration-request", {
     name: "implementation",
     prompt: "Implement the claimed change and report the evidence.",
     cwd,
-    model_slot: "write-critical",
+    tier: "max",
+    can_edit: true,
     allow_nested_read_agents: true,
     metadata: { operationId },
   },

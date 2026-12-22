@@ -296,6 +296,26 @@ describe("extension teammate inbox wake", () => {
     expect(startLeadWatchdog).toHaveBeenCalledOnce();
   });
 
+  it("tells the lead what changed for its agent choices, beside the system prompt", async () => {
+    const handlers = new Map<string, Function[]>();
+    const message = { customType: "pi-extended-teams-choices", content: "Agent choices", display: false };
+    const choiceMessage = vi.fn((): typeof message | undefined => undefined).mockReturnValueOnce(message);
+    registerExtensionEvents({
+      registerMessageRenderer: vi.fn(),
+      on: vi.fn((name: string, handler: Function) => handlers.set(name, [...(handlers.get(name) || []), handler])),
+    }, {
+      isTeammate: false, agentName: "team-lead", getTeamName: () => "team", setSessionCtx: vi.fn(), terminal: {}, quietTrigger: vi.fn(),
+      startLeadInboxPolling: vi.fn(), startLeadWatchdog: vi.fn(), buildRoster: vi.fn(async () => ({ teamName: "team", members: [] })),
+      formatRosterForPrompt: vi.fn(() => "Roster: empty"), choiceMessage,
+    });
+    const [handler] = handlers.get("before_agent_start") || [];
+    const first = await handler({ systemPrompt: "base" }), second = await handler({ systemPrompt: "base" });
+    expect(first.message).toEqual(message);
+    expect(second).not.toHaveProperty("message");
+    // The cached part of the prompt stays the same whether or not there is news.
+    expect(second.systemPrompt).toBe(first.systemPrompt);
+  });
+
   it("injects level selection and literal-wait rules into every lead prompt", async () => {
     const handlers = new Map<string, Function[]>();
     registerExtensionEvents({
@@ -317,14 +337,14 @@ describe("extension teammate inbox wake", () => {
     const [handler] = handlers.get("before_agent_start") || [];
     const result = await handler({ systemPrompt: "base" });
 
-    expect(result.systemPrompt).toContain("read-review is the normal default");
-    expect(result.systemPrompt).toContain("Use read-collect when the lane gathers bounded facts");
-    expect(result.systemPrompt).toContain("Use read-analyze when it must explain behavior or root cause");
-    expect(result.systemPrompt).toContain("Reserve read-critical for irreducible high-stakes");
-    expect(result.systemPrompt).toContain("write-patch for a narrow localized change");
-    expect(result.systemPrompt).toContain("write-feature for a bounded feature");
-    expect(result.systemPrompt).toContain("write-system for a cross-cutting integration/refactor");
-    expect(result.systemPrompt).toContain("write-critical only for high-risk");
+    expect(result.systemPrompt).toContain("Use fast to gather bounded facts or make a small, clear edit");
+    expect(result.systemPrompt).toContain("mid is the normal default");
+    expect(result.systemPrompt).toContain("Use high to explain a root cause");
+    expect(result.systemPrompt).toContain("Reserve max for irreducible high-stakes");
+    expect(result.systemPrompt).toContain("An agent only reads unless you pass can_edit: true");
+    expect(result.systemPrompt).toContain("Spend quota that would otherwise expire unused");
+    expect(result.systemPrompt).toContain("pass that agent's name in replaces");
+    expect(result).not.toHaveProperty("message");
     expect(result.systemPrompt).toContain("A spawned agent owns its assigned lane");
     expect(result.systemPrompt).toContain("end the turn");
     expect(result.systemPrompt).toContain("One get_agent_status snapshot is allowed");

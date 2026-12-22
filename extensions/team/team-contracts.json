@@ -21,7 +21,7 @@
     },
     {
       "id": "writers.request-only-lead-spawns",
-      "description": "Nested delegation is off by default. Only explicitly opted-in depth-0 write-feature/write-critical agents receive restricted read-only spawn_agent/spawn_swarm_agents tools; they may request any canonical read tier and any count subject to global capacity. Read agents, depth-1 children, write-patch, and write-system remain denied. Children report to the requesting writer and cannot delegate."
+      "description": "Nested delegation is off by default. Only explicitly opted-in depth-0 mid or max agents that can edit receive restricted read-only spawn_agent/spawn_swarm_agents tools; they may request any tier and any count subject to global capacity. Agents that only read, depth-1 children, and fast or high agents remain denied. Children report to the requesting writer and cannot delegate."
     },
     {
       "id": "messaging.push-on-completion",

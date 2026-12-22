@@ -3,6 +3,7 @@ import {
   clearGlobalFavoriteModels,
   FAVORITE_MODEL_SLOTS,
   globalSettingsPath,
+  hasSavedTiers,
   loadSettings,
   normalizeFavoriteModelSlot,
   replaceGlobalFavoriteModels,
@@ -15,6 +16,7 @@ import {
 import { normalizeQualifiedModel } from "../../src/utils/model-resolution";
 import { resolveExternalHarness } from "../../src/utils/external-harness-config";
 import { clampThinkingLevel, getSupportedThinkingLevels } from "../../src/utils/thinking-levels";
+import { openTiers } from "./tiers-command";
 import { getAvailableModels, type AvailableRegisteredModel } from "../internal/model-selection";
 
 interface AvailableModelOption extends AvailableRegisteredModel {
@@ -404,6 +406,10 @@ export function registerFavoriteModelsCommand(pi: any): void {
       const action = parts[0];
 
       try {
+        if (hasSavedTiers()) {
+          if (action) throw new Error("Your models are saved per tier now, so this has no effect. Use /agents-tiers.");
+          return await openTiers(ctx);
+        }
         if (!action) {
           if (ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
             await showFavoriteModelsPicker(ctx);

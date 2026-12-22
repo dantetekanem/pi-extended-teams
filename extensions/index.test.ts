@@ -1515,10 +1515,10 @@ describe("extension integration", () => {
   });
 
   it.each([
-    { modelSlot: "read-review", external: false },
-    { modelSlot: "read-review", external: true },
-    { modelSlot: "write-critical", external: true },
-  ])("updates $modelSlot context usage without remounting (external: $external)", async ({ modelSlot, external }) => {
+    { modelSlot: "read-review", label: "mid", external: false },
+    { modelSlot: "read-review", label: "mid", external: true },
+    { modelSlot: "write-critical", label: "max, can edit", external: true },
+  ])("updates $modelSlot context usage without remounting (external: $external)", async ({ modelSlot, label, external }) => {
     const setup = await setupExtension();
     try {
       let billedTokenCount = 0;
@@ -1581,11 +1581,11 @@ describe("extension integration", () => {
       const initialRendered = widget.render(160).join("\n");
       expect(initialRendered).toContain("agent activity");
       if (external) {
-        expect(initialRendered.split("\n")[1].trimEnd()).toBe(`└─ (reader) · ${modelSlot} · external agent running · 1s`);
+        expect(initialRendered.split("\n")[1].trimEnd()).toBe(`└─ (reader) · ${label} · external agent running · 1s`);
         await vi.advanceTimersByTimeAsync(1_000);
-        expect(widget.render(160).join("\n")).toContain(`(reader) · ${modelSlot} · external agent running · 2s`);
+        expect(widget.render(160).join("\n")).toContain(`(reader) · ${label} · external agent running · 2s`);
       } else {
-        expect(initialRendered).toMatch(/\(reader\) model\/high · read-review · 1s · 0 tok \(0%\) · Reviewing focused test coverage\.{1,3}/);
+        expect(initialRendered).toMatch(/\(reader\) model\/high · mid · 1s · 0 tok \(0%\) · Reviewing focused test coverage\.{1,3}/);
       }
       expect(initialRendered).not.toContain("597 tok");
       expect(initialRendered).not.toContain("secret agent thought");
@@ -1607,7 +1607,7 @@ describe("extension integration", () => {
       await vi.advanceTimersByTimeAsync(1_000);
       updatedRendered = widget.render(160).join("\n");
       const elapsed = external ? "4s" : "3s";
-      expect(updatedRendered).toContain(`(reader) model/${runningState.thinking} · ${modelSlot} · ${elapsed} · 80k tok (40%) · Writing the final report`);
+      expect(updatedRendered).toContain(`(reader) model/${runningState.thinking} · ${label} · ${elapsed} · 80k tok (40%) · Writing the final report`);
       expect(updatedRendered).not.toContain("2.3M tok");
       expect(requestRender).toHaveBeenCalled();
       expect(ctx.ui.setWidget.mock.calls.filter((call: any[]) => call[0] === "01-pi-extended-teams-readers" && typeof call[1] === "function")).toHaveLength(1);
@@ -1730,7 +1730,7 @@ describe("extension integration", () => {
       const widget = widgetCall![1]({ requestRender: vi.fn() });
       const activeRendered = widget.render(180).join("\n");
       expect(activeRendered).toContain("3 active · 2 read · 1 write");
-      expect(activeRendered).toMatch(/\(writer\) model\/xhigh · \+2 · write-critical · .* · 25 tok \(0%\) · Implementing parent work\.{1,3}/);
+      expect(activeRendered).toMatch(/\(writer\) model\/xhigh · \+2 · max, can edit · .* · 25 tok \(0%\) · Implementing parent work\.{1,3}/);
       expect(activeRendered).not.toContain("completed-helper");
 
       // Failed helpers remain in their live runner/runtime records until async
@@ -1898,7 +1898,7 @@ describe("extension integration", () => {
         .reverse()
         .find((call: any[]) => call[0] === "01-pi-extended-teams-readers" && typeof call[1] === "function");
       const widget = widgetCall![1]({ requestRender: vi.fn() });
-      expect(widget.render(180).join("\n")).toMatch(/\(writer\) model\/xhigh · \+1 · write-critical/);
+      expect(widget.render(180).join("\n")).toMatch(/\(writer\) model\/xhigh · \+1 · max, can edit/);
 
       rejectPrompt(new Error("provider rejected prompt"));
       await failureDeliveryStarted;
@@ -2772,7 +2772,7 @@ describe("extension integration", () => {
       expect(rendered).toContain("runtime-writer");
       expect(rendered).toContain("Canonical runtime slot");
       expect(rendered).toContain("legacy-writer");
-      expect(rendered).toContain("write-system");
+      expect(rendered).toContain("high, can edit");
       expect(rendered).not.toContain("writing-hard");
       expect(rendered).not.toContain("inactive-writer");
     } finally {

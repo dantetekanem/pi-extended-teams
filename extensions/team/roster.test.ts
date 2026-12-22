@@ -32,8 +32,8 @@ describe("peer plan formatting", () => {
     ]);
 
     expect(plan).toContain("Coordinator: team-lead");
-    expect(plan).toContain("- reader (read-critical)");
-    expect(plan).toContain("- writer (write-feature)");
+    expect(plan).toContain("- reader (max)");
+    expect(plan).toContain("- writer (mid, can edit)");
     expect(plan.match(/- reader/g)).toHaveLength(1);
   });
 });

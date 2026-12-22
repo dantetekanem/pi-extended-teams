@@ -232,6 +232,23 @@ nativeTest.each(["cancellation", "denial"] as const)("native Antigravity %s neve
 }, 90_000);
 
 describe("external agent ownership and reports", () => {
+  it.each([
+    ["finished", (f: Awaited<ReturnType<typeof setup>>) => f.complete()],
+    ["failed", (f: Awaited<ReturnType<typeof setup>>) => f.fail(new Error("Usage limit reached"))],
+    ["stopped", (f: Awaited<ReturnType<typeof setup>>) => { void f.lifecycle.shutdownTeammate("test", f.member); }],
+  ] as const)("tells once that an external run %s, under the model it was started with", async (ended, finish) => {
+    const f = await setup();
+    f.member.externalHarness!.args = ["--model", "claude-haiku-5-5"];
+    const onRunEnded = vi.fn();
+    Object.assign(f.options, { onRunEnded });
+    const run = f.launch();
+    await vi.waitFor(() => expect(f.control.start).toHaveBeenCalled());
+    finish(f);
+    await run;
+    await vi.waitFor(() => expect(onRunEnded).toHaveBeenCalledOnce());
+    expect(onRunEnded).toHaveBeenCalledWith(expect.objectContaining({ name: "reader" }), { startedAt: expect.any(Number), ended, tokens: null }, expect.stringContaining("claude-haiku-5-5"));
+  });
+
   it("refuses messages in words for the process transport", async () => {
     const f = await setup();
     f.control.isProcessTransport = true;

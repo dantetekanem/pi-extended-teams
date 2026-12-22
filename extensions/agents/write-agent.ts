@@ -3,7 +3,7 @@ import * as teams from "../../src/utils/teams";
 import * as messaging from "../../src/utils/messaging";
 import * as runtime from "../../src/utils/runtime";
 import * as writeQueue from "../../src/utils/write-queue";
-import { loadSettings, normalizeFavoriteModelSlot, requireConfiguredFavoriteModel, roleForFavoriteModelSlot } from "../../src/utils/settings";
+import { loadSettings, normalizeFavoriteModelSlot, isTierModel, requireConfiguredFavoriteModel, roleForFavoriteModelSlot } from "../../src/utils/settings";
 import type { Member } from "../../src/utils/models";
 import { isTeamsDebugEnabled, teamDebugLogPath, writeTeamsDebugEvent } from "../internal/debug";
 import { buildPiCommand, checkChildPiModelAvailability, getPiExtendedTeamsExtensionSource, getPiLaunchCommand } from "../internal/pi-command";
@@ -60,7 +60,8 @@ function stopAndVerifySpawnedPane(terminal: any, paneId: string): string | null 
 
 function assertWriterUsesConfiguredLevel(member: Member): void {
   const settings = loadSettings({ projectDir: member.cwd });
-  const configured = requireConfiguredFavoriteModel(settings, member.modelSlot);
+  const picked = isTierModel(settings, member.modelSlot, member.model, member.thinking);
+  const configured = picked ? null : requireConfiguredFavoriteModel(settings, member.modelSlot);
   const slot = configured?.slot ?? normalizeFavoriteModelSlot(member.modelSlot);
   if (!slot) throw new Error(`Unknown favorite model slot "${String(member.modelSlot)}".`);
   const role = roleForFavoriteModelSlot(slot);

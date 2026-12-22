@@ -1241,7 +1241,8 @@ describe("in-process read agent tool wiring", () => {
     const ctx = { sessionManager: { getSessionId: () => "root", getEntries: () => rootEntries },
       ui: { setStatus: vi.fn() }, modelRegistry: { find: () => ({ provider: "provider", id: "model" }) } };
     handlers.get("session_start")!({}, ctx);
-    const options = { ...makeRunOptions(), beginCostRun: cost.begin };
+    const onRunEnded = vi.fn();
+    const options = { ...makeRunOptions(), beginCostRun: cost.begin, onRunEnded };
     const getEntries = vi.fn(() => {
       if (outcome === "snapshot-failed") throw new Error("snapshot unavailable");
       return entries;
@@ -1257,7 +1258,7 @@ describe("in-process read agent tool wiring", () => {
     session.prompt.mockImplementation(async () => {
       expect(cost.total()).toEqual({ usd: 0, complete: false });
       startedAt = options.runningReadAgents.get("team:reader")!.startedAt;
-      entries.push({ id: "assistant-1", type: "message", message: { role: "assistant", provider: "p", model: "observed-first", usage: { cost: { total: 1 } }, content: "private" } });
+      entries.push({ id: "assistant-1", type: "message", message: { role: "assistant", provider: "p", model: "observed-first", usage: { output: 15, cost: { total: 1 } }, content: "private" } });
       if (outcome === "failed") throw new Error("provider failure");
       if (outcome === "cancelled") options.runningReadAgents.get("team:reader")!.stopRequested = true;
     });
@@ -1269,11 +1270,17 @@ describe("in-process read agent tool wiring", () => {
     session.dispose.mockImplementation(() => expect(cost.total().complete).toBe(false));
     await runReadAgentInProcess("team", { ...fixtureMember("reader"), parentLifecycleRunId: "parent-run" }, "inspect", ctx, options);
     if (outcome === "cleanup-blocked") {
+      expect(onRunEnded).not.toHaveBeenCalled();
       expect(cost.total()).toEqual({ usd: 0, complete: false });
       expect(rootEntries.at(-1).data.phase).toBe("pending");
       expect(await readLifecycleTombstone("team", "reader")).toMatchObject({ status: "occupied" });
     } else {
       const unknown = outcome === "snapshot-failed" || outcome === "startup-failed";
+      expect(onRunEnded).toHaveBeenCalledOnce();
+      expect(onRunEnded).toHaveBeenCalledWith(expect.objectContaining({ name: "reader" }), {
+        startedAt: expect.any(Number), tokens: unknown ? null : 15,
+        ended: outcome === "failed" || outcome === "startup-failed" ? "failed" : outcome === "cancelled" ? "stopped" : "finished",
+      });
       expect(cost.total()).toEqual({ usd: unknown ? 0 : 3, complete: !unknown });
       expect(rootEntries.at(-1).data).toMatchObject({
         outcome: outcome === "failed" || outcome === "startup-failed" ? "failed" : outcome === "cancelled" ? "cancelled" : "completed",
@@ -1284,7 +1291,7 @@ describe("in-process read agent tool wiring", () => {
         expect(getEntries).toHaveBeenCalledOnce();
         expect(telemetry).toEqual({ schemaVersion: 1, agentName: "reader", role: "read", startedAt,
           completedAt: expect.any(Number), parentLifecycleRunId: "parent-run", modelSlot: "read-review", entries: [
-            { id: "assistant-1", type: "message", message: { role: "assistant", provider: "p", model: "observed-first", usage: { cost: { total: 1 } } } },
+            { id: "assistant-1", type: "message", message: { role: "assistant", provider: "p", model: "observed-first", usage: { output: 15, cost: { total: 1 } } } },
             { id: "abort-usage", type: "usage", kind: "cache-warm", provider: "p", model: "observed-late", usage: { cost: { total: 2 } } },
           ] });
         expect(telemetry.completedAt).toBeGreaterThanOrEqual(snapshotTime!);
@@ -2903,9 +2910,8 @@ describe("in-process read agent tool wiring", () => {
     expect(sessionOptions.customTools.find((tool: any) => tool.name === "spawn_agent")?.description).toBe("restricted single");
     expect(sessionOptions.customTools.find((tool: any) => tool.name === "spawn_swarm_agents")?.description).toBe("restricted swarm");
     const promptText = piMocks.loaderOptions[0].systemPrompt;
-    expect(promptText).toContain("opted-in depth-0 write-feature/write-critical run");
     expect(promptText).toContain("restricted spawn_agent or spawn_swarm_agents");
-    expect(promptText).toContain("any canonical read-* tier and any helper count");
+    expect(promptText).toContain("Choose any tier and any helper count");
     expect(promptText).toContain("global read capacity and queue");
     expect(promptText).toContain("Children report to you and cannot delegate");
     expect(promptText).toContain("end your turn without calling report_and_exit");
@@ -3373,7 +3379,7 @@ describe("in-process read agent tool wiring", () => {
     expect(sessionOptions.tools).not.toContain("spawn_swarm_agents");
     expect(sessionOptions.customTools.some((tool: any) => tool.name === "spawn_agent" || tool.name === "spawn_swarm_agents")).toBe(false);
     const promptText = piMocks.loaderOptions[0].systemPrompt;
-    expect(promptText).not.toContain("opted-in depth-0 write-feature/write-critical run");
+    expect(promptText).not.toContain("restricted spawn_agent or spawn_swarm_agents");
     if (delegationDepth === 1) {
       expect(promptText).toContain(`depth-1 read helper requested by 'writer'`);
       expect(promptText).toContain("report_and_exit deliverable goes to that requesting writer");

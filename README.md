@@ -1,6 +1,6 @@
 # pi-extended-teams
 
-pi-extended-teams runs read and write agents inside Pi, with eight configurable tiers and a live view of their work. Optional external harnesses run in Herdr panes, or headless in the background outside Herdr. Agents have separate conversations and return their results to the session that spawned them.
+pi-extended-teams runs agents inside Pi, with four configurable tiers and a live view of their work. Optional external harnesses run in Herdr panes, or headless in the background outside Herdr. Agents have separate conversations and return their results to the session that spawned them.
 
 [![pi-extended-teams demo](assets/pi-extended-teams-demo.gif)](assets/pi-extended-teams-demo.gif)
 
@@ -8,11 +8,11 @@ pi-extended-teams runs read and write agents inside Pi, with eight configurable 
 
 - Run readers and writers in parallel. One agent can trace a failure while another checks tests or works on a separate change. File claims help writers coordinate their edits.
 
-- Choose models by the work they will do. Eight tiers cover collection, review, analysis, critical reasoning, patches, features, system changes, and critical implementation. Each tier has its own model and thinking setting, with the lead's settings as the fallback.
+- Put several models in each of four tiers, from any subscription or API key. The main agent picks one for each job. It sees what is left of each subscription, how fast it is being used, and which models failed before. That history stays on your computer, and no model is called to make it.
 
-- Run Claude Code, OpenCode, Amp, or Codex through optional global profiles. Bind a profile to a tier; the CLI controls its own model, effort, and permissions.
+- Run Claude Code, OpenCode, Amp, or Codex through optional global profiles. Add a profile to a tier; the CLI controls its own model, effort, and permissions.
 
-- Let a native Pi writer call in specialists. A `write-feature` or `write-critical` agent can spawn read helpers when explicitly enabled. Helpers can use Pi or an external harness, report to that writer, and cannot delegate further.
+- Let a native Pi writer call in specialists. A `mid` or `max` agent that can edit can spawn read helpers when explicitly enabled. Helpers can use Pi or an external harness, report to that writer, and cannot delegate further.
 
 - Direct agent-to-agent messaging lets readers send findings straight to writers. Spawned groups receive a shared assignment snapshot, and native Pi agents can wait up to 60 seconds for a clarification reply without polling.
 
@@ -58,7 +58,7 @@ Run `/pi-extended-teams-onboard` for setup recommendations, then ask for what yo
 
 External runs need an installed CLI. Inside Herdr each run gets a sibling pane; elsewhere the CLI runs headless, so its profile must let it work without asking for approval. Ask your model to read [the external harness setup guide](docs/external-harnesses.md) to configure profiles in `~/.pi/agent/pi-extended-teams/settings.json`.
 
-Set `favoriteModels.<tier>.harness` to a profile name for automatic selection. Spawn calls select only `model_slot`; `harness` overrides are rejected. The existing picker displays the harness and its arguments. Unbound tiers stay native; missing external prerequisites fail without falling back to Pi.
+Add a profile to a tier with `/agents-tiers`, next to its Pi models. The main agent then picks it by name; `harness` overrides are rejected. Missing external prerequisites fail without falling back to Pi.
 
 External agents write private temporary report artifacts. Pi validates and saves the report before notifying the spawning owner; an idle or finished CLI alone does not count as completion. Pi does not mirror external transcripts, tool activity, tokens, or cost. Assigned checks, automatic repair, checkpoints, and batch-report grouping remain native-only.
 

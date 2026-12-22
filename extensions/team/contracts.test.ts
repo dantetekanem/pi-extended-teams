@@ -38,9 +38,9 @@ describe("persisted team behavior contracts", () => {
     expect(byId["ui.agent-follow-navigation"]).toContain("pairs tool calls with their results in readable blocks");
     expect(byId["ui.agent-follow-navigation"]).toContain("provides an input for direct messages");
     expect(byId["ui.agent-follow-navigation"]).toContain("Pressing x stops the selected subagent");
-    expect(byId["writers.request-only-lead-spawns"]).toContain("explicitly opted-in depth-0 write-feature/write-critical");
-    expect(byId["writers.request-only-lead-spawns"]).toContain("any canonical read tier and any count subject to global capacity");
-    expect(byId["writers.request-only-lead-spawns"]).toContain("Read agents, depth-1 children, write-patch, and write-system remain denied");
+    expect(byId["writers.request-only-lead-spawns"]).toContain("explicitly opted-in depth-0 mid or max agents that can edit");
+    expect(byId["writers.request-only-lead-spawns"]).toContain("any tier and any count subject to global capacity");
+    expect(byId["writers.request-only-lead-spawns"]).toContain("Agents that only read, depth-1 children, and fast or high agents remain denied");
     expect(byId["writers.request-only-lead-spawns"]).toContain("requesting writer and cannot delegate");
     expect(byId["messaging.push-on-completion"]).toContain("classified completion notice to the lead");
     expect(byId["runtime.reload-disposes-background-handles"]).toContain("title/initial-trigger timers");

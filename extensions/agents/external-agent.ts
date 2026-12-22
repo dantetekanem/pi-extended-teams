@@ -12,6 +12,7 @@ import { runReadAgentInProcess, type RunReadAgentOptions } from "./read-agent";
 import { closeReadAgentMessageDelivery } from "./read-agent-session-lifecycle";
 import { createExternalHarnessRun, ExternalCapacityError, type ExternalHarnessResult } from "./external-harness";
 import { agyBinding, createAgyRun } from "./agy-acp";
+import { memberModelId } from "../choice/choice-runtime";
 
 type DialogOptions = { timeout: number; signal: AbortSignal };
 type ApprovalUI = { mode?: string; hasUI?: boolean; ui?: {
@@ -42,6 +43,9 @@ export async function runExternalAgent(
   const nativeBinding = agy ? agyBinding(profile.args) : null;
   const approval = ctx as ApprovalUI | undefined;
   let resolveFinished!: () => void;
+  // The member changes when a native fallback takes over, and that run then ends under its own model.
+  const modelId = memberModelId(member) ?? undefined;
+  let ended: "finished" | "failed" | "stopped" = "stopped";
   const state: RunningReadAgent = {
     runId,
     name: member.name,
@@ -60,6 +64,7 @@ export async function runExternalAgent(
     finished: new Promise<void>(resolve => { resolveFinished = resolve; }),
     // External work has no Pi tool telemetry. Missing tokens must not trigger an idle kill.
     activeWork: new Set(["external-harness"]),
+    onCostSettled: () => options.onRunEnded?.(member, { startedAt: state.startedAt, ended, tokens: null }, modelId),
   };
   state.resolveFinished = resolveFinished;
   const isCurrent = () => options.isCurrentReadAgentRun(key, state);
@@ -219,6 +224,7 @@ export async function runExternalAgent(
     if (state.stopRequested || !isCurrent()) return;
     state.status = "finishing";
     state.acceptingMessages = false;
+    ended = external.outcome === "failed" ? "failed" : external.outcome === "cancelled" ? "stopped" : "finished";
     const publishing = publish(external);
     state.activeOperationSettlementPromise = publishing.catch(() => {});
     await publishing;
@@ -255,6 +261,7 @@ export async function runExternalAgent(
       }
     }
     if (!state.stopRequested && isCurrent()) {
+      ended = "failed";
       state.lastError = { message: String(error), timestamp: Date.now() };
       if (state.finalizationBlockedReason) {
         tellLead(state.finalizationBlockedReason, false);

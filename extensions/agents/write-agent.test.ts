@@ -61,6 +61,7 @@ vi.mock("../../src/utils/settings", () => ({
     debug: { enabled: false },
     agentSessions: { showInResume: mocks.showInResume },
   })),
+  isTierModel: vi.fn(() => false),
   requireFavoriteModelLevel: vi.fn(() => mocks.favoriteLevel),
   requireConfiguredFavoriteModel: vi.fn(() => mocks.configuredFavorite),
   normalizeFavoriteModelSlot: vi.fn((slot: string) => slot === "write-patch" ? slot : null),

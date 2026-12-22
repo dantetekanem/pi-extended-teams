@@ -23,22 +23,22 @@ Read agents are the default. Edit agents are opt-in and must own isolated files.
 
 A request to use agents triggers this mapping, not a fixed-size swarm or delegation of the whole request to one writer. Honor user restrictions on delegation. See `skills/teams.md` for the context handoff contract.
 
-## Intent tiers
+## Tiers
 
-Pass `model_slot`, not a raw role, model, or thinking level. Configured favorites take priority; an unconfigured tier inherits the lead-session model and thinking. Use `/agents-favorite-models` to configure tiers.
+Pass `tier`, and `can_edit: true` when the agent must change files. An agent only reads otherwise. A tier can hold several models on different subscriptions: pass `model` with a name from the latest "Agent choices" note to choose one, or leave it out for the tier's first. Never pass a role, thinking level, or raw model id. A tier with no model uses the lead's model and thinking. `/agents-tiers` configures them.
 
-| Tier | Outcome |
-| --- | --- |
-| `read-collect` | Bounded facts and evidence |
-| `read-review` | Focused review, verification, and test gaps |
-| `read-analyze` | Connected explanation or root cause |
-| `read-critical` | Irreducible high-stakes reasoning |
-| `write-patch` | Narrow localized edit |
-| `write-feature` | Bounded feature with a known design |
-| `write-system` | Integration or refactoring within an isolated scope |
-| `write-critical` | High-risk security, concurrency, recovery, or data-integrity change |
+| Tier | How hard the job is | With `can_edit: true` |
+| --- | --- | --- |
+| `fast` | Bounded facts, logs, inventories, or test output | A small, clear edit |
+| `mid` (default) | Focused review, verification, and test gaps | A bounded feature with a known design |
+| `high` | A root cause across connected evidence | An integration or refactor across parts |
+| `max` | Irreducible high-stakes security, architecture, or concurrency reasoning | High-risk security, concurrency, recovery, migration, or data-integrity work |
 
-Nested read helpers require explicit `allow_nested_read_agents: true` on a depth-0 `write-feature` or `write-critical` spawn. Children remain read-only and cannot delegate. Other tiers cannot spawn helpers.
+Pass `replaces` with an earlier agent's name when a job is done again because that agent got it wrong or never started.
+
+Internally a tier plus `can_edit` still maps to one of eight slots (`read-collect` … `write-critical`), which identify runs in saved state and in older callers. The mapping lives only in `src/choice/tiers.ts`.
+
+Nested read helpers require explicit `allow_nested_read_agents: true` on a depth-0 `mid` or `max` spawn that can edit. Children remain read-only and cannot delegate. Other agents cannot spawn helpers.
 
 ## Public tools
 

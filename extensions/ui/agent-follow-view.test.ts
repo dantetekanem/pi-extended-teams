@@ -452,12 +452,12 @@ describe("agent follow component", () => {
     }, makeTheme());
     try {
       const initial = component.render(180).join("\n");
-      expect(initial).toContain("\x1b[38;2;255;214;235mwrite-patch\x1b[39m");
+      expect(initial).toContain("\x1b[38;2;255;214;235mfast, can edit\x1b[39m");
       expect(initial).toContain("\x1b[38;2;255;215;0m(75%)\x1b[39m");
       agent.modelSlot = "read-critical";
       agent.contextUsage = { tokens: 180_000, contextWindow: 200_000, percent: 90 };
       const updated = component.render(180).join("\n");
-      expect(updated).toContain("\x1b[38;2;255;146;200mread-critical\x1b[39m");
+      expect(updated).toContain("\x1b[38;2;255;146;200mmax\x1b[39m");
       expect(updated).toContain("\x1b[38;2;255;85;85m(90%)\x1b[39m");
       expect(stripAnsi(updated)).toContain("-> reader");
       expect(component.render(60).every(line => visibleWidth(line) <= 60)).toBe(true);

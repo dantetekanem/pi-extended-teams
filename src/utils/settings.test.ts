@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ACCEPTED_FAVORITE_MODEL_SLOTS,
   DEFAULT_SETTINGS,
@@ -13,6 +13,7 @@ import {
   canonicalPersistedModelSlot,
   clearGlobalFavoriteModels,
   globalSettingsPath,
+  isTierModel,
   loadSettings,
   normalizeFavoriteModelSlot,
   projectSettingsPath,
@@ -23,6 +24,7 @@ import {
   resolveRole,
   roleForFavoriteModelSlot,
   setGlobalFavoriteModel,
+  setGlobalTier,
   type PiExtendedTeamsSettings,
 } from "./settings";
 
@@ -559,5 +561,64 @@ describe("resolveRole", () => {
 
   it("falls back to requested role without a category", () => {
     expect(resolveRole(structuredClone(DEFAULT_SETTINGS), "write")).toBe("write");
+  });
+});
+
+describe("tiers", () => {
+  const sol = { name: "sol", model: "openai-codex/gpt-6.2-sol", thinking: "medium" };
+  const haiku = { harness: "haiku" };
+  const externalHarnesses = { haiku: { kind: "claude", args: ["--model", "claude-haiku-5-5"] } };
+  const names = (tier: "fast" | "mid" | "high" | "max") => loadSettings({ homeDir }).tiers[tier].map(model => model.name);
+
+  it("builds tiers from the eight older favorites when none are saved", () => {
+    writeGlobal({ favoriteModels: { "read-review": { model: "openai/gpt-6-luna", thinking: "low" }, "write-feature": { model: sol.model, thinking: "medium" } } });
+    expect(names("mid")).toEqual(["luna", "sol"]);
+    expect(names("fast")).toEqual([]);
+  });
+
+  it("uses a tier's first model for reading and editing, whatever the older favorites say", () => {
+    writeGlobal({ favoriteModels: { "read-review": { model: "openai/gpt-6-luna", thinking: "low" } }, externalHarnesses, tiers: { mid: [sol, haiku], fast: [haiku, sol] } });
+    const { favoriteModels, tiers } = loadSettings({ homeDir });
+    expect(tiers.mid.map(model => model.subscription)).toEqual(["openai", "claude"]);
+    for (const slot of ["read-review", "write-feature"] as const) expect(favoriteModels[slot]).toMatchObject({ model: sol.model, thinking: "medium" });
+    for (const slot of ["read-collect", "write-patch"] as const) expect(favoriteModels[slot]).toMatchObject({ harness: "haiku" });
+  });
+
+  it("saves one tier and leaves every other setting alone", () => {
+    writeGlobal({ externalHarnesses, somethingElse: 1, tiers: { fast: [haiku] } });
+    setGlobalTier("mid", loadSettings({ homeDir }).tiers.fast, { homeDir });
+    const saved = JSON.parse(fs.readFileSync(globalSettingsPath(homeDir), "utf8"));
+    expect(saved).toEqual({ externalHarnesses, somethingElse: 1, tiers: { fast: [haiku], mid: [{ name: "haiku", harness: "haiku" }] } });
+    expect(names("mid")).toEqual(["haiku"]);
+  });
+
+  it("knows which model and effort belong to a slot's tier", () => {
+    writeGlobal({ tiers: { mid: [sol] } });
+    const settings = loadSettings({ homeDir });
+    expect(isTierModel(settings, "read-review", sol.model, "medium")).toBe(true);
+    expect(isTierModel(settings, "write-feature", sol.model, "medium")).toBe(true);
+    expect(isTierModel(settings, "read-review", sol.model, "high")).toBe(false);
+    expect(isTierModel(settings, "read-collect", sol.model, "medium")).toBe(false);
+  });
+
+  it("reads a quota command only when it is a list of words", () => {
+    expect(loadSettings({ homeDir }).quota.command).toBeNull();
+    writeGlobal({ quota: { command: ["hobkin", "usage", "--json"] } });
+    expect(loadSettings({ homeDir }).quota.command).toEqual(["hobkin", "usage", "--json"]);
+    writeGlobal({ quota: { command: "hobkin usage" } });
+    expect(loadSettings({ homeDir }).quota.command).toBeNull();
+  });
+
+  it("ignores tiers and a quota command that a project tries to set", () => {
+    writeProject({ tiers: { mid: [sol] }, quota: { command: ["anything"] } });
+    const settings = loadSettings({ homeDir, projectDir });
+    expect(settings.tiers.mid).toEqual([]);
+    expect(settings.quota.command).toBeNull();
+  });
+
+  it("keeps settings elsewhere while PI_EXTENDED_TEAMS_DIR is set", () => {
+    vi.stubEnv("PI_EXTENDED_TEAMS_DIR", projectDir);
+    try { expect(globalSettingsPath()).toBe(path.join(projectDir, "settings.json")); } finally { vi.unstubAllEnvs(); }
+    expect(globalSettingsPath(homeDir)).toContain(homeDir);
   });
 });

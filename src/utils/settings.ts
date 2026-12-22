@@ -15,6 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { normalizeQualifiedModel } from "./model-resolution";
 import { THINKING_LEVEL_NAMES, type ThinkingLevelName } from "./thinking-levels";
+import { readTiers, slotsOf, tierOfSlot, TIERS, type Tier, type TierModel, type TierModels } from "../choice/tiers";
 
 export { THINKING_LEVEL_NAMES, type ThinkingLevelName } from "./thinking-levels";
 
@@ -126,6 +127,11 @@ export interface ExperimentalConfig {
   durableAgents: boolean;
 }
 
+export interface QuotaConfig {
+  /** Prints what is left of each subscription as JSON (docs/reference.md). `null` when everything is paid by API key. */
+  command: string[] | null;
+}
+
 export const DEFAULT_ACTIVITY_COLORS = {
   name: "#50FA7B",
   model: "#FFD700",
@@ -149,6 +155,9 @@ export interface PiExtendedTeamsSettings {
   readHelpers: ReadHelpersConfig;
   roles: Record<AgentRole, RoleModelConfig>;
   favoriteModels: Partial<Record<FavoriteModelSlot, FavoriteModelConfig>>;
+  /** The models each tier may run on. The first one is used when a spawn names none. */
+  tiers: TierModels;
+  quota: QuotaConfig;
   categories: Record<string, CategoryConfig>;
   extensions: ExtensionsConfig;
   agentSessions: AgentSessionsConfig;
@@ -171,6 +180,8 @@ export const DEFAULT_SETTINGS: PiExtendedTeamsSettings = {
     write: { model: null, thinking: null },
   },
   favoriteModels: {},
+  tiers: { fast: [], mid: [], high: [], max: [] },
+  quota: { command: null },
   categories: {},
   extensions: { allow: null, block: [] },
   agentSessions: { showInResume: false },
@@ -178,8 +189,10 @@ export const DEFAULT_SETTINGS: PiExtendedTeamsSettings = {
   experimental: { durableAgents: false },
 };
 
-export function globalSettingsPath(homeDir: string = os.homedir()): string {
-  return path.join(homeDir, ".pi", "agent", "pi-extended-teams", "settings.json");
+/** `PI_EXTENDED_TEAMS_DIR` keeps settings and the choice log somewhere else, such as while trying a new version. */
+export function globalSettingsPath(homeDir?: string): string {
+  const directory = homeDir === undefined ? process.env.PI_EXTENDED_TEAMS_DIR : undefined;
+  return path.join(directory || path.join(homeDir ?? os.homedir(), ".pi", "agent", "pi-extended-teams"), "settings.json");
 }
 
 export function projectSettingsPath(projectDir: string): string {
@@ -363,6 +376,23 @@ function applyLayer(acc: PiExtendedTeamsSettings, raw: any, options: { favoriteM
     }
   }
 
+  if (includeFavoriteModels) {
+    acc.tiers = readTiers(raw.tiers, acc.favoriteModels, raw.externalHarnesses);
+    // Callers that still name one of the eight older slots get the first model of its tier.
+    for (const tier of TIERS) {
+      if (!Array.isArray(raw.tiers?.[tier])) continue;
+      const first = acc.tiers[tier][0];
+      for (const slot of slotsOf(tier)) {
+        if (first) acc.favoriteModels[slot] = { model: first.model, thinking: first.thinking, ...(first.harness ? { harness: first.harness } : {}) };
+        else delete acc.favoriteModels[slot];
+      }
+    }
+    if (raw.quota && typeof raw.quota === "object") {
+      const command = raw.quota.command;
+      acc.quota.command = Array.isArray(command) && command.length && command.every(part => typeof part === "string") ? command : null;
+    }
+  }
+
   if (raw.categories && typeof raw.categories === "object") {
     for (const [name, value] of Object.entries<any>(raw.categories)) {
       if (!value || typeof value !== "object") continue;
@@ -409,10 +439,9 @@ export function loadSettings(options?: {
   projectDir?: string;
   homeDir?: string;
 }): PiExtendedTeamsSettings {
-  const homeDir = options?.homeDir ?? os.homedir();
   const acc: PiExtendedTeamsSettings = structuredClone(DEFAULT_SETTINGS);
 
-  applyLayer(acc, readJson(globalSettingsPath(homeDir)));
+  applyLayer(acc, readJson(globalSettingsPath(options?.homeDir)));
   if (options?.projectDir) {
     // Favorite model slots are intentionally global-only: /agents-favorite-models
     // writes ~/.pi/agent/pi-extended-teams/settings.json, so spawn resolution must
@@ -474,7 +503,7 @@ export function setGlobalFavoriteModel(
   if (!model) throw new Error(`Favorite model slot "${canonicalSlot}" requires a fully qualified provider/model.`);
   if (!thinking) throw new Error(`Favorite model slot "${canonicalSlot}" requires a valid thinking level.`);
 
-  const filePath = globalSettingsPath(options?.homeDir ?? os.homedir());
+  const filePath = globalSettingsPath(options?.homeDir);
   const raw = readRawSettingsObject(filePath);
   const existing = raw.favoriteModels && typeof raw.favoriteModels === "object" && !Array.isArray(raw.favoriteModels)
     ? raw.favoriteModels
@@ -494,7 +523,7 @@ export function clearGlobalFavoriteModels(options?: {
     throw new Error(`Unknown favorite model slot "${options.slot}".`);
   }
 
-  const filePath = globalSettingsPath(options?.homeDir ?? os.homedir());
+  const filePath = globalSettingsPath(options?.homeDir);
   const raw = readRawSettingsObject(filePath);
   const existing = raw.favoriteModels && typeof raw.favoriteModels === "object" && !Array.isArray(raw.favoriteModels)
     ? raw.favoriteModels
@@ -528,7 +557,7 @@ export function replaceGlobalFavoriteModels(
     next[slot] = { model, thinking };
   }
 
-  const filePath = globalSettingsPath(options?.homeDir ?? os.homedir());
+  const filePath = globalSettingsPath(options?.homeDir);
   const raw = readRawSettingsObject(filePath);
   raw.favoriteModels = next;
   writeRawSettingsObject(filePath, raw);
@@ -539,7 +568,7 @@ export function replaceGlobalExtensionAllow(
   allow: string[] | null,
   options?: { homeDir?: string }
 ): void {
-  const filePath = globalSettingsPath(options?.homeDir ?? os.homedir());
+  const filePath = globalSettingsPath(options?.homeDir);
   const raw = readRawSettingsObject(filePath);
   const extensions = raw.extensions && typeof raw.extensions === "object" && !Array.isArray(raw.extensions)
     ? { ...raw.extensions }
@@ -547,6 +576,27 @@ export function replaceGlobalExtensionAllow(
   extensions.allow = allow === null ? null : (toStringList(allow) ?? []);
   raw.extensions = extensions;
   writeRawSettingsObject(filePath, raw);
+}
+
+/** Saves the models of one tier and leaves the others, and every unrelated setting, as they are. */
+export function setGlobalTier(tier: Tier, models: readonly Pick<TierModel, "name" | "model" | "thinking" | "harness">[], options?: { homeDir?: string }): void {
+  const filePath = globalSettingsPath(options?.homeDir);
+  const raw = readRawSettingsObject(filePath);
+  const tiers = raw.tiers && typeof raw.tiers === "object" && !Array.isArray(raw.tiers) ? raw.tiers : {};
+  raw.tiers = { ...tiers, [tier]: models.map(({ name, model, thinking, harness }) => (harness ? { name, harness } : { name, model, thinking })) };
+  writeRawSettingsObject(filePath, raw);
+}
+
+/** True once a tier was saved, which is when the eight older one-model settings stop deciding for it. */
+export function hasSavedTiers(options?: { homeDir?: string }): boolean {
+  const { tiers } = readRawSettingsObject(globalSettingsPath(options?.homeDir));
+  return !!tiers && typeof tiers === "object" && TIERS.some(tier => Array.isArray((tiers as Record<string, unknown>)[tier]));
+}
+
+/** True when a run's model and effort are one of those configured for its tier. */
+export function isTierModel(settings: PiExtendedTeamsSettings, slot: unknown, model: unknown, thinking: unknown): boolean {
+  const tier = tierOfSlot(normalizeFavoriteModelSlot(slot));
+  return !!tier && settings.tiers[tier].some(entry => entry.model !== null && entry.model === model && entry.thinking === thinking);
 }
 
 export function requireConfiguredFavoriteModel(

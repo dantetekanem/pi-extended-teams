@@ -54,6 +54,18 @@ Run `/pi-extended-teams-onboard` for setup recommendations, then ask for what yo
 
 > Use separate agents to investigate the failure and check the test coverage. Bring their findings back together.
 
+## Choose models for each tier
+
+Run `/agents-tiers` to add, order, and remove the models of `fast`, `mid`, `high`, and `max`. A tier with no model uses the lead's.
+
+To let the main agent see what is left of your subscriptions, name a command that prints it as JSON in `~/.pi/agent/pi-extended-teams/settings.json`:
+
+```json
+{ "quota": { "command": ["hobkin", "usage", "--json"] } }
+```
+
+Skip this when you pay by API key. `/agents-tiers status` shows exactly what the main agent is told. [The reference](docs/reference.md#quota) has the JSON format and what is saved.
+
 ## External harnesses
 
 External runs need an installed CLI. Inside Herdr each run gets a sibling pane; elsewhere the CLI runs headless, so its profile must let it work without asking for approval. Ask your model to read [the external harness setup guide](docs/external-harnesses.md) to configure profiles in `~/.pi/agent/pi-extended-teams/settings.json`.

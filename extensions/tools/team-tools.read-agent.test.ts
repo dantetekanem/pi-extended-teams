@@ -13,6 +13,7 @@ import * as messaging from "../../src/utils/messaging.js";
 import type { Member } from "../../src/utils/models.js";
 import type { RunningReadAgent } from "../runtime/types.js";
 import { TIERS } from "../../src/choice/tiers.js";
+import { createChoiceRuntime } from "../choice/choice-runtime.js";
 import { readLifecycleTombstone } from "../../src/utils/lifecycle-tombstone.js";
 import { closePersistedRecipient } from "../team/recipient-closure.js";
 import { createPendingChildController } from "../runtime/pending-child-controller.js";
@@ -1251,7 +1252,7 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
       return harness.tools.get(tool)!.execute(tool, params, abort(), undefined, ctx);
     };
     const started = (harness: ReturnType<typeof registerTools>) => harness.runReadAgentInProcess.mock.calls.map(call => call[1]);
-    const choices = () => ({ track: vi.fn(), news: vi.fn((): string | undefined => undefined), replaced: vi.fn((_name: string) => true) });
+    const choices = () => ({ track: vi.fn(), news: vi.fn((): string | undefined => undefined), runNamed: vi.fn((name: string): string | undefined => `run-of-${name}`), replaced: vi.fn() });
 
     beforeEach(() => {
       vi.spyOn(externalProfiles, "resolveExternalHarness").mockImplementation(name => ({ name: String(name), kind: "claude", command: "/bin/claude", args: ["--model", "claude-haiku-5-5"], instructions: "" }) as any);
@@ -1326,15 +1327,30 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
       const first = await run(harness, "spawn_agent", { name: "one", prompt: "Look", tier: "mid" });
       const second = await run(harness, "spawn_agent", { name: "two", prompt: "Look again", tier: "mid", model: "terra", replaces: "one" });
       expect(facts.track.mock.calls.map(call => call[0].name)).toEqual(["one", "two"]);
-      expect(facts.replaced.mock.calls).toEqual([["one"]]);
+      expect(facts.replaced.mock.calls).toEqual([["run-of-one"]]);
       expect(first.content[0].text).toContain("Agent choices, new");
       expect(second.content[0].text).not.toContain("Agent choices");
       expect(started(harness)[1]).not.toHaveProperty("replaces");
     });
 
+    it.each(["spawn_agent", "spawn_swarm_agents"])("marks the earlier run when %s gives the new agent the same name", async tool => {
+      const directory = path.join(root, "choices");
+      const facts = createChoiceRuntime({ directory });
+      const harness = registerTools({ choices: facts } as any);
+      const again = { name: "one", prompt: "Look", tier: "mid", replaces: "one" };
+      await run(harness, "spawn_agent", { name: "one", prompt: "Look", tier: "mid" });
+      const first = started(harness)[0].lifecycleRunId;
+      harness.completions.get("one")!();
+      await vi.waitFor(async () => expect((await teams.readConfig("session-test-session")).members.some(member => member.name === "one")).toBe(false));
+      await run(harness, tool, tool === "spawn_agent" ? again : { agents: [again] });
+      expect(started(harness)[1].lifecycleRunId).not.toBe(first);
+      const [file] = fs.readdirSync(directory);
+      expect(JSON.parse(fs.readFileSync(path.join(directory, file), "utf8"))).toMatchObject({ type: "replaced", id: first });
+    });
+
     it("says so when the agent to replace is unknown, and still starts the new one", async () => {
       const facts = choices();
-      facts.replaced.mockReturnValue(false);
+      facts.runNamed.mockReturnValue(undefined);
       const harness = registerTools({ choices: facts } as any);
       const result = await run(harness, "spawn_swarm_agents", { defaults: { tier: "mid" }, agents: [{ name: "two", prompt: "Look", replaces: "ghost" }] });
       expect(result.content[0].text).toContain("No earlier agent named ghost");

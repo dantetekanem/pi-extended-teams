@@ -89,7 +89,7 @@ export interface TeamToolsOptions {
   setSessionCtx?(ctx: any): void;
   pendingChildController?: PendingChildController;
   /** Follows what became of each choice. Absent in tests and hosts that do not keep one. */
-  choices?: Pick<ChoiceRuntime, "track" | "replaced" | "news">;
+  choices?: Pick<ChoiceRuntime, "track" | "runNamed" | "replaced" | "news">;
   isHostAttached?(): boolean;
   waitForHost?(): Promise<void>;
 }
@@ -119,6 +119,7 @@ export interface TeamToolsRuntime {
 
 /** Carries the main agent's own pick through admission. A symbol, so no caller can pass one as an argument. */
 const PICKED_MODEL = Symbol("picked tier model");
+interface EarlierAgent { name: string; runId: string | undefined }
 
 interface SpawnTeammateOptions {
   peerPlan?: string;
@@ -197,7 +198,8 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     if (forbidden.length === 0) return;
     throw new Error(
       `${context} takes a tier, and a model only by the name it has in that tier. Do not pass ${forbidden.join(", ")} on its own.`
-    );  }
+    );
+  }
 
   /** Turns `tier`, `can_edit` and `model` into the slot a run is admitted by, with the picked model beside it. */
   function withTier(params: any, context: string): any {
@@ -221,11 +223,21 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
 
   const pickedModel = (params: any): TierModel | undefined => params?.[PICKED_MODEL];
 
-  /** Links a job that is being done again to the agent that had it, and says what changed for the next choice. */
-  function choiceNotes(replaces: readonly unknown[]): string {
-    const names = replaces.filter((name): name is string => typeof name === "string" && !!name.trim());
-    const unknown = names.filter(name => options.choices?.replaced(name.trim()) === false);
-    const notes = [unknown.length ? `No earlier agent named ${unknown.join(", ")} in this session, so nothing was marked as replaced.` : "", options.choices?.news() ?? ""];
+  /** Who had this job before, looked up before the new agent starts because it may take the same name. */
+  function earlierAgent(replaces: unknown): EarlierAgent | undefined {
+    if (typeof replaces !== "string" || !replaces.trim()) return undefined;
+    return { name: replaces.trim(), runId: options.choices?.runNamed(replaces) };
+  }
+
+  /** Marks jobs that are being done again, and says what changed for the next choice. */
+  function choiceNotes(earlier: ReadonlyArray<EarlierAgent | undefined>): string {
+    if (!options.choices) return "";
+    const unknown: string[] = [];
+    for (const agent of earlier) {
+      if (agent?.runId) options.choices.replaced(agent.runId);
+      else if (agent) unknown.push(agent.name);
+    }
+    const notes = [unknown.length ? `No earlier agent named ${unknown.join(", ")} in this session, so nothing was marked as replaced.` : "", options.choices.news() ?? ""];
     return notes.filter(Boolean).map(note => `\n\n${note}`).join("");
   }
 
@@ -1488,6 +1500,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
 
     const { replaces, ...assignment } = withTier(params, "spawn_agent");
     params = assignment;
+    const earlier = earlierAgent(replaces);
     const initialHarness = externalHarnessForSpawn(params, ctx);
     const agySnapshot = initialHarness?.kind === "agy" ? initialHarness : undefined;
     params = { ...params, checkpoint: createCheckpointAssignment(params.checkpoint, params.prompt, params.continue_from)?.policy };
@@ -1504,7 +1517,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
       ? `Agent ${name} queued at position ${result.details.queuePosition}.`
       : `Agent ${name} started (${result.details.role}, ${result.details.mode || "in-process"}).`;
     return {
-      content: [{ type: "text", text: `${outcome}\n${AGENT_WAIT_CONTRACT}${choiceNotes([replaces])}` }],
+      content: [{ type: "text", text: `${outcome}\n${AGENT_WAIT_CONTRACT}${choiceNotes([earlier])}` }],
       details: { ...result.details, name, session: sessionName },
     };
   }
@@ -1659,12 +1672,12 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
         const sessionId = getPiSessionId(ctx);
         if (groupPolicy && (!sessionId || !_toolCallId?.trim())) throw new Error("Completion groups require a bound session and runtime submission identity.");
         const agySnapshots: Array<Member["externalHarness"]> = [];
-        const replacedNames: unknown[] = [];
+        const earlierAgents: Array<EarlierAgent | undefined> = [];
         const mergedAgents = params.agents.map((agent: any, index: number) => {
           const label = `spawn_swarm_agents agent ${index + 1}`;
           if (!defaultsHaveTier && !hasOwnParam(agent, "tier")) rejectDirectModelSelection(agent, label);
           const { replaces, ...merged } = withTier(mergeSwarmAgentParams(params.defaults || {}, agent), label);
-          replacedNames.push(replaces);
+          earlierAgents.push(earlierAgent(replaces));
           const profile = externalHarnessForSpawn({ ...merged, ...(groupPolicy ? { completion_group: groupPolicy } : {}) }, ctx);
           agySnapshots[index] = profile?.kind === "agy" ? profile : undefined;
           merged.checkpoint = createCheckpointAssignment(merged.checkpoint, merged.prompt, merged.continue_from)?.policy;
@@ -1736,7 +1749,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
         for (const item of spawned) lines.push(`- ${item.name}: ${item.queued ? `queued at position ${item.queuePosition}` : `${item.role}, ${item.mode || "in-process"}`}`);
         for (const item of failed) lines.push(`- ${item.name}: failed — ${item.error}`);
         lines.push(AGENT_WAIT_CONTRACT);
-        const notes = choiceNotes(replacedNames.filter((_name, index) => !failed.some(item => item.name === names[index])));
+        const notes = choiceNotes(earlierAgents.filter((_name, index) => !failed.some(item => item.name === names[index])));
         return { content: [{ type: "text", text: `${lines.join("\n")}${notes}` }], details: { session: sessionName, spawned, failed,
           ...(group ? { completionGroup: { groupId: group.groupId, journalPath: group.journalPath } } : {}) } };
       });

@@ -93,12 +93,22 @@ describe("choice runtime", () => {
 
   it("links a replacement by name, and says when it knows no such agent", () => {
     const runtime = make(several, null);
-    end(runtime, member({ name: "Form-Checks" }), "finished", 60_000);
-    expect(runtime.replaced("form-checks")).toBe(true);
-    expect(runtime.replaced("someone-else")).toBe(false);
+    const first = member({ name: "Form-Checks" });
+    end(runtime, first, "finished", 60_000);
+    const earlier = runtime.runNamed("form-checks");
+    expect(earlier).toBe(first.lifecycleRunId);
+    expect(runtime.runNamed("someone-else")).toBeUndefined();
+    runtime.replaced(earlier!);
     const saved = fs.readFileSync(path.join(directory, "2026-12.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
     expect(saved.map(line => line.type)).toEqual(["job", "replaced"]);
     expect(JSON.stringify(saved)).not.toMatch(/form-checks/i);
+  });
+
+  it("never fails a spawn because the history cannot be written", () => {
+    const runtime = make(several, null);
+    fs.rmSync(directory, { recursive: true, force: true });
+    fs.writeFileSync(directory, "a file where the folder should be");
+    expect(() => runtime.replaced("run")).not.toThrow();
   });
 
   it("records a run once, and only one it was told to follow", () => {

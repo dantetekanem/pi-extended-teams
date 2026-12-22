@@ -85,12 +85,22 @@ const counts = (job: ScoredJob) => job.ended !== "stopped" || job.replaced;
 const ago = (ms: number) => { const hours = ms / 3_600_000; return hours < 1 ? "under an hour" : hours < 48 ? `${Math.round(hours)} h` : `${Math.round(hours / 24)} days`; };
 const title = (word: string) => word[0].toUpperCase() + word.slice(1);
 
+/** Map.groupBy, which Node 20 does not have. */
+function grouped<T, K>(items: readonly T[], keyOf: (item: T) => K): Map<K, T[]> {
+  const groups = new Map<K, T[]>();
+  for (const item of items) {
+    const group = groups.get(keyOf(item));
+    if (group) group.push(item); else groups.set(keyOf(item), [item]);
+  }
+  return groups;
+}
+
 export interface Lesson { key: string; model?: string; text: string }
 
 /** What the main agent reads before it chooses: nothing unless something is wrong. `jobs` are oldest first. */
 export function lessons(jobs: readonly ScoredJob[], now: number, nameOf: (id: string) => string): Lesson[] {
   const found: Lesson[] = [], dead = new Set<string>(), counted = jobs.filter(counts);
-  for (const [model, runs] of Map.groupBy(counted, job => job.model)) {
+  for (const [model, runs] of grouped(counted, job => job.model)) {
     // Only an agent that finished clears it. One that fails after minutes proves nothing.
     const fails = runs.slice(runs.findLastIndex(job => job.ended === "finished") + 1).filter(neverStarted).length;
     if (fails < RULES.deadRuns) continue;
@@ -98,8 +108,8 @@ export function lessons(jobs: readonly ScoredJob[], now: number, nameOf: (id: st
     const since = now - runs.at(-1)!.endedAt, test = since >= RULES.testAfterMs;
     found.push({ key: `${test ? "test" : "skip"}:${model}`, model, text: `${title(nameOf(model))} failed to start ${fails} times in a row (last ${ago(since)} ago). ${test ? "Before you use it again, test it with one agent." : "Skip it for now."}` });
   }
-  for (const [tier, runs] of Map.groupBy(counted.filter(job => !dead.has(job.model) && !neverStarted(job)), job => job.tier)) {
-    const scores = [...Map.groupBy(runs, job => job.model)].flatMap(([model, all]) => {
+  for (const [tier, runs] of grouped(counted.filter(job => !dead.has(job.model) && !neverStarted(job)), job => job.tier)) {
+    const scores = [...grouped(runs, job => job.model)].flatMap(([model, all]) => {
       const last = all.slice(-RULES.lastJobs);
       return last.length < RULES.enoughJobs ? [] : [{ model, of: last.length, good: last.filter(worked).length }];
     }).sort((a, b) => b.good / b.of - a.good / a.of);

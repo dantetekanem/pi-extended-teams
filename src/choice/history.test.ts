@@ -29,6 +29,12 @@ describe("lessons", () => {
     expect(say([dead(), dead(), dead({ ended: "finished" })])).toEqual([]);
   });
 
+  it("works on Node 20, which has no Map.groupBy", () => {
+    const { groupBy } = Map;
+    Reflect.deleteProperty(Map, "groupBy");
+    try { expect(say([dead(), dead()])).toHaveLength(1); } finally { Object.assign(Map, { groupBy }); }
+  });
+
   it("compares models only with enough jobs and a real gap", () => {
     const sonnet = (count: number) => many(count, index => job({ model: "claude/claude-sonnet-5-6", replaced: index % 10 === 0 }));
     const sol = (count: number) => many(count, index => job({ replaced: index % 2 === 0 }));

@@ -143,12 +143,11 @@ export function createChoiceRuntime(options: ChoiceRuntimeOptions = {}) {
       memberByName.set(member.name.toLowerCase(), member);
       tracked.set(member, { startedLeft: id ? weekLeft(subscriptionOf(id)) : null });
     },
-    /** Marks an earlier agent's job as done again. False when this session knows no such agent. */
-    replaced(name: string): boolean {
-      const id = memberByName.get(name.toLowerCase())?.lifecycleRunId;
-      if (!id) return false;
-      log.replaced(id, clock());
-      return true;
+    /** The run of an earlier agent in this session. Ask before starting the new agent, which may take the same name. */
+    runNamed: (name: string): string | undefined => memberByName.get(name.trim().toLowerCase())?.lifecycleRunId,
+    /** Marks an earlier run's job as done again. The new agent already runs, so a full disk must not fail its spawn. */
+    replaced(runId: string): void {
+      try { log.replaced(runId, clock()); } catch { /* Only this note is lost. */ }
     },
     settled(member: Member, end: RunEnd, modelId = memberModelId(member)) {
       const start = tracked.get(member), tier = tierOfSlot(member.modelSlot);

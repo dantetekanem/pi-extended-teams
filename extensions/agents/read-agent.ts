@@ -365,10 +365,12 @@ export function handleReadAgentSessionEvent(
   if (eventType === "message_update" || eventType === "message_end" || eventType === "turn_end" || eventType === "agent_end") {
     try {
       refreshReadAgentStats(state, session, assistantActivityMarked);
-      renderReadAgentStatus();
     } catch {
       // Ignore stats races while the nested session is shutting down.
     }
+    renderReadAgentStatus();
+  } else if (eventType === "agent_start" || eventType === "turn_start" || eventType === "tool_execution_start" || eventType === "tool_execution_end") {
+    renderReadAgentStatus();
   }
 }
 
@@ -701,6 +703,9 @@ export async function runReadAgentInProcess(
     runId: lifecycleRunId,
     name: member.name,
     teamName: readTeamName,
+    parentAgentName: member.parentAgentName,
+    parentRunId: member.parentLifecycleRunId,
+    groupId: member.completionGroup?.groupId,
     role,
     startedAt: Date.now(),
     tokensUsed: 0,

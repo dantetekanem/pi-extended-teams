@@ -19,6 +19,10 @@ export interface TaskRuntimeToolsOptions {
   runningReadAgents: Map<string, RunningReadAgent>;
   readAgentKey(teamName: string, agentName: string): string;
   interruptTeammate?(agentName: string): Promise<TeammateInterruptResult>;
+  onAgentStopped?(teamName: string, info: {
+    runId?: string; name: string; role: string; model?: string; modelSlot?: string; thinking?: string;
+    parentAgentName?: string; parentRunId?: string; groupId?: string; startedAt?: number;
+  }): void;
   cancelQueuedAgent?(teamName: string, agentName: string): boolean | Promise<boolean>;
   shutdownTeammate(teamName: string, member: Member, options?: ShutdownTeammateOptions): Promise<ReadAgentTeardownResult>;
   getTeamName(): string | null | undefined;
@@ -124,6 +128,15 @@ export function registerTaskRuntimeTools(pi: any, options: TaskRuntimeToolsOptio
             },
           };
         }
+        const live = runningState?.runId === member.lifecycleRunId ? runningState : undefined;
+        try {
+          options.onAgentStopped?.(teamName, {
+            runId: member.lifecycleRunId, name: member.name, role: member.role ?? live?.role ?? "write",
+            model: member.model ?? live?.model, modelSlot: member.modelSlot ?? live?.modelSlot, thinking: member.thinking ?? live?.thinking,
+            parentAgentName: member.parentAgentName ?? live?.parentAgentName, parentRunId: member.parentLifecycleRunId ?? live?.parentRunId,
+            groupId: member.completionGroup?.groupId ?? live?.groupId, startedAt: member.joinedAt ?? live?.startedAt,
+          });
+        } catch { /* Observer failures must not fail a completed stop. */ }
         return {
           content: [{ type: "text", text: `Stopped agent ${params.agent_name}${params.reason ? `: ${params.reason}` : "."}` }],
           details: { session: teamName, agentName: params.agent_name, stopped: true, reason: params.reason, teardown },

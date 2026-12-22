@@ -322,6 +322,38 @@ pi.events.emit("pi-extended-teams:orchestration-request", {
 
 The correlated response is `{ requestId, type, ok: true, details, content }` or `{ requestId, type, ok: false, error }`. `prompt` is a direct string; it may reference a packaged prompt file, but there is no `prompt_file` API. Normal tier/capacity/lifecycle rules and the extension allowlist apply. This is a lead-session event-bus integration, not external RPC; teammate sessions cannot satisfy requests.
 
+### Live roster observability
+
+Subscribe to `pi-extended-teams:roster-changed` before querying `pi-extended-teams:roster-snapshot-request` on the lead session's `pi.events`. The query fills a matching request synchronously; subscribing first also catches the startup baseline if Teams has not attached yet.
+
+```ts
+import type { RosterChangedEvent, RosterSnapshotRequest } from "pi-extended-teams/orchestration/types";
+
+let stopWatchingRoster: (() => void) | undefined;
+pi.on("session_start", (_event, ctx) => {
+  stopWatchingRoster?.();
+  const sessionId = ctx.sessionManager.getSessionId();
+  const refresh = () => {
+    const request: RosterSnapshotRequest = { version: 1, sessionId };
+    pi.events.emit("pi-extended-teams:roster-snapshot-request", request);
+    if (request.result) renderRoster(request.result);
+  };
+  const unsubscribe = pi.events.on("pi-extended-teams:roster-changed", (payload) => {
+    const event = payload as RosterChangedEvent;
+    if (event.version === 1 && event.sessionId === sessionId) refresh();
+  });
+  stopWatchingRoster = unsubscribe;
+  refresh();
+});
+
+pi.on("session_shutdown", () => {
+  stopWatchingRoster?.();
+  stopWatchingRoster = undefined;
+});
+```
+
+See [docs/roster-observability.md](roster-observability.md) for the fields, reload behavior and limits.
+
 ### Host-only native child startup policy
 
 Trusted in-process hosts may import `registerNativeChildPolicy` from `pi-extended-teams/src/native-child-policy.ts` and register against the actual parent `ctx.sessionManager` before requesting children. This is not a spawn parameter or model tool. Unregistered parents keep normal behavior.

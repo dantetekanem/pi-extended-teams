@@ -8,6 +8,7 @@ import { runReadAgentInProcess, sendMessageToRunningReadAgent } from "./agents/r
 import { createWriteAgentRuntime } from "./agents/write-agent.js";
 import { registerExtensionEvents } from "./events/register-events.js";
 import { createLifecycleRuntime } from "./team/lifecycle.js";
+import { createRosterObserver } from "./team/roster-observer.js";
 import { createCombinedSessionCost } from "./team/session-cost.js";
 import { buildRoster as buildTeamRoster, formatRosterForPrompt, releaseAllClaimsForAgent, requireTeamContext as resolveTeamContext, requireWriteAgentTeam as resolveWriteAgentTeam } from "./team/roster.js";
 import { createWriterScreenState, registerWriterScreenShortcut, removeWriterScreenTab, upsertWriterScreenTab, type ActiveWriterTab } from "./team/writer-screens.js";
@@ -42,7 +43,7 @@ import type { Member } from "../src/utils/models";
 import { projectAgentStatus, projectLifecycleFence } from "../src/orchestration/status-projection";
 import { getTerminalAdapter } from "../src/adapters/terminal-registry";
 import { createSpawnResourcePlan, parentProjectTrustForSpawn } from "./resources/spawn-resource-plan.js";
-import { generateExtensionInstanceId, generateLifecycleRunId, listLifecycleTombstones, onLifecycleTombstoneCleared, readLifecycleTombstone } from "../src/utils/lifecycle-tombstone";
+import { generateExtensionInstanceId, generateLifecycleRunId, listLifecycleTombstones, onLifecycleTombstoneChanged, onLifecycleTombstoneCleared, readLifecycleTombstone } from "../src/utils/lifecycle-tombstone";
 
 export default function (pi: ExtensionAPI): void {
   if (process.env.PI_AGENT_NAME) { createExecutionRuntime(pi); return; }
@@ -122,6 +123,17 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
     return createSpawnResourcePlan({ ...input, projectTrusted, pi });
   };
   let teamToolsRuntime: TeamToolsRuntime | undefined;
+  const rosterObserver = isTeammate ? undefined : createRosterObserver({
+    getTeamName: () => teamName,
+    runningReadAgents,
+    terminal,
+    listPublicQueuedSpawns: name => teamToolsRuntime?.listPublicQueuedSpawns(name) ?? [],
+    getPendingAdmissionCount: name => teamToolsRuntime?.pendingAdmissionCount(name) ?? 0,
+  });
+  function notifyRosterLifecycle(name?: string): void {
+    if (!name?.startsWith("prompt-build-") && (!teamName || teamName === name)) rosterObserver?.notifyLifecycleChanged();
+  }
+  const unsubscribeRosterFence = rosterObserver && onLifecycleTombstoneChanged(notifyRosterLifecycle);
   const pendingChildController = createPendingChildController();
   const activeAgentSleepController = createActiveAgentSleepController();
   const { startWriteAgent, drainWriteQueue, releaseWriteAgentSleepAssertion } = createWriteAgentRuntime({
@@ -129,8 +141,8 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
     getProjectTrusted: (cwd) => parentProjectTrustForSpawn(sessionCtx, cwd),
     createResourcePlan: createCurrentSpawnResourcePlan,
     sleepController: activeAgentSleepController,
-    onWriterActive: (tab) => { upsertWriterScreenTab(writerScreenState, tab); markTeamActivityStatusDirty(0); },
-    onWriterInactive: (targetTeamName, member) => { removeWriterScreenTab(writerScreenState, { teamName: targetTeamName, name: member.name, paneId: member.tmuxPaneId }); markTeamActivityStatusDirty(0); },
+    onWriterActive: (tab) => { upsertWriterScreenTab(writerScreenState, tab); notifyRosterLifecycle(tab.teamName); markTeamActivityStatusDirty(0); },
+    onWriterInactive: (targetTeamName, member) => { removeWriterScreenTab(writerScreenState, { teamName: targetTeamName, name: member.name, paneId: member.tmuxPaneId }); notifyRosterLifecycle(targetTeamName); markTeamActivityStatusDirty(0); },
   });
   const { shutdownTeammate, startLeadWatchdog, stopLeadWatchdog } = createLifecycleRuntime({
     isTeammate,
@@ -152,11 +164,13 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
       parentRunId: member.lifecycleRunId,
     }),
     onWriterInactive: (targetTeamName, member) => {
+      notifyRosterLifecycle(targetTeamName);
       releaseWriteAgentSleepAssertion(targetTeamName, member);
       removeWriterScreenTab(writerScreenState, { teamName: targetTeamName, name: member.name, paneId: member.tmuxPaneId });
       markTeamActivityStatusDirty(0);
     },
     onTeammateClosing: (targetTeamName, member) => {
+      notifyRosterLifecycle(targetTeamName);
       if (!member.lifecycleRunId) return;
       pendingChildController.cancelParent({
         teamName: targetTeamName,
@@ -165,6 +179,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
       });
     },
     onTeammateSettled: (targetTeamName, member) => {
+      notifyRosterLifecycle(targetTeamName);
       if (!member.lifecycleRunId) return;
       if (member.parentAgentName && member.parentLifecycleRunId) {
         pendingChildController.settleChildRun({
@@ -414,6 +429,8 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
     };
     pi.events?.emit?.("pi-extended-teams:agent-report", { teamName: reportTeamName, name, startedAt, tokens, report, ok, details });
 
+    notifyRosterLifecycle(reportTeamName); // Reconcile the durable report, keyed by its exact run ID.
+
     // pi-prompt prompt-build teams are extension-controlled fanout jobs. Their
     // reports are consumed by pi-prompt via the event above and must not be
     // injected as visible user turns, otherwise the main agent starts answering
@@ -565,6 +582,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
 
   function markTeamActivityStatusDirty(delayMs = TEAM_ACTIVITY_RENDER_DEBOUNCE_MS): void {
     if (extensionShuttingDown) return;
+    rosterObserver?.notifyActivityChanged();
     teamActivityRenderDirty = true;
     queueTeamActivityStatusRender(delayMs);
   }
@@ -943,7 +961,6 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
         const fence = await readLifecycleTombstone(teamName, nextQueued.name);
         if (fence.status !== "absent") break;
         const queued = nextQueued;
-
         try {
           const config = await teams.readConfig(queued.teamName);
           const launchContext = sessionCtx;
@@ -1036,6 +1053,8 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
             { metadata: { finalReport: true, helperCompletion: true, outcome: "failed", requestedBy: queued.requester } }
           ).catch(() => {});
           await notifyLeadOfInboxReports(queued.teamName).catch(() => {});
+        } finally {
+          notifyRosterLifecycle(queued.teamName);
         }
       }
     } finally {
@@ -1139,6 +1158,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
     if (name.startsWith("prompt-build-")) return;
     if (teamName !== name) {
       teamName = name;
+      rosterObserver?.notifyTeamChanged();
     }
     ensureReadAgentStatusTicker();
     startLeadInboxPolling();
@@ -1277,6 +1297,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
     detachPresentation();
     leadWakeNotifiedMessageKeys.clear();
     lifecycleFenceClearUnsubscribe();
+    unsubscribeRosterFence?.();
     try {
       await stopRunningAgentsForShutdown(reason);
     } finally {
@@ -1443,6 +1464,12 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
     startWriteAgent,
     shutdownTeammate,
     adoptTeamAsLead,
+    onQueueChanged: notifyRosterLifecycle,
+    onAdmissionChanged: notifyRosterLifecycle,
+    onTerminalTransition: (name, entry) => {
+      // The queue change publishes the removal and terminal history together.
+      rosterObserver?.recordTerminalTransition(name, entry, { publish: false });
+    },
     onCompletionGroupUse: groupId => { currentCompletionGroups.add(groupId); },
     buildRoster,
     isTeammate,
@@ -1488,6 +1515,13 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
     runningReadAgents,
     readAgentKey,
     interruptTeammate,
+    onAgentStopped: (name, info) => {
+      rosterObserver?.recordTerminalTransition(name, {
+        ...info, id: info.runId ?? `${info.name}@${name}:${info.startedAt ?? Date.now()}`,
+        status: "cancelled", outcome: "cancelled", completedAt: Date.now(),
+      });
+      notifyRosterLifecycle(name);
+    },
     cancelQueuedAgent: (targetTeamName, targetAgentName) => teamToolsRuntime?.cancelQueuedAgent(targetTeamName, targetAgentName) ?? false,
     shutdownTeammate,
     getTeamName: () => teamName,
@@ -1500,6 +1534,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
     async attach(binding) {
       host!.attach(binding);
       const ctx = host!.snapshot(binding.ctx);
+      rosterObserver?.attach(binding.pi, ctx);
       const costAttached = combinedSessionCost?.attach(binding.pi, ctx);
       await host!.emit("session_start", binding.event, ctx);
       if (!host!.attached) return;
@@ -1507,6 +1542,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
     },
     activate() {
       host!.flush();
+      rosterObserver?.activate();
       teamToolsRuntime?.resumeQueues();
       void drainReadHelperQueueOnce();
       if (teamName) void notifyLeadOfInboxReports(teamName).catch(warnGroup);
@@ -1515,10 +1551,12 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
       sessionCtx?.ui?.setWidget?.("01-pi-extended-teams-readers", undefined);
       sessionCtx?.ui?.setWidget?.("01-pi-extended-teams-status", undefined);
       detachPresentation();
+      rosterObserver?.detach();
       combinedSessionCost?.detach();
       host?.detach();
     },
     async close(reason) {
+      rosterObserver?.deactivate();
       teamToolsRuntime.closeAdmission();
       executionClosing = true;
       sessionCtx?.ui?.setWidget?.("01-pi-extended-teams-readers", undefined);

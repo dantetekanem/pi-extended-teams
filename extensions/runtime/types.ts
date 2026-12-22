@@ -7,6 +7,9 @@ export interface RunningReadAgent extends ManagedReadAgentLifecycleState {
   runId: string;
   name: string;
   teamName: string;
+  parentAgentName?: string;
+  parentRunId?: string;
+  groupId?: string;
   startedAt: number;
   tokensUsed: number;
   contextUsage?: ContextUsageSnapshot;

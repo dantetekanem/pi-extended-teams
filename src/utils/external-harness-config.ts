@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { agyBinding } from "./agy-profile";
+import { tierOfSlot } from "../choice/tiers";
 import {
   FAVORITE_MODEL_SLOTS,
   globalSettingsPath,
@@ -15,7 +17,7 @@ import {
 
 export interface ExternalHarnessProfile {
   name: string;
-  kind: "claude" | "opencode" | "amp" | "codex";
+  kind: "claude" | "opencode" | "amp" | "codex" | "agy";
   command: string;
   args: string[];
   instructions: string;
@@ -26,7 +28,7 @@ export interface ExternalHarnessProfile {
   };
 }
 
-const KINDS = new Set<ExternalHarnessProfile["kind"]>(["claude", "opencode", "amp", "codex"]);
+const KINDS = new Set<ExternalHarnessProfile["kind"]>(["claude", "opencode", "amp", "codex", "agy"]);
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -38,7 +40,7 @@ export function resolveExternalHarness(
   options: { homeDir?: string; env?: NodeJS.ProcessEnv; modelSlot?: FavoriteModelSlot } = {},
 ): ExternalHarnessProfile {
   if (typeof name !== "string" || !name.trim()) throw new Error("External harness profile name is required.");
-  const file = globalSettingsPath(options.homeDir ?? os.homedir());
+  const file = globalSettingsPath(options.homeDir);
   let settings: unknown;
   try {
     settings = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -68,6 +70,11 @@ export function resolveExternalHarness(
 
   const kind = profile.kind as ExternalHarnessProfile["kind"];
   const args = (profile.args as string[] | undefined) ?? [];
+  if (kind === "agy") {
+    agyBinding(args);
+    if (profile.nativeFallback === true) throw new Error("Native Antigravity profiles do not support fallback.");
+    if (process.platform !== "darwin") throw new Error("Native Antigravity profiles require the macOS process sandbox.");
+  }
   let nativeFallback: ExternalHarnessProfile["nativeFallback"];
   if (profile.nativeFallback) {
     if (kind !== "claude" || args.some(arg => /^--(?:settings|bare)(?:=|$)/.test(arg))) {
@@ -75,7 +82,8 @@ export function resolveExternalHarness(
     }
     const global = loadSettings({ homeDir: options.homeDir });
     const slot = normalizeFavoriteModelSlot(options.modelSlot);
-    if (!slot || global.favoriteModels[slot]?.harness !== name) {
+    const tier = tierOfSlot(slot);
+    if (!slot || (global.favoriteModels[slot]?.harness !== name && !(tier && global.tiers[tier].some(model => model.harness === name)))) {
       throw new Error("Native fallback must use the tier bound to this harness.");
     }
     const lowerSlot = FAVORITE_MODEL_SLOTS[FAVORITE_MODEL_SLOTS.indexOf(slot) - 1];
@@ -89,7 +97,8 @@ export function resolveExternalHarness(
     nativeFallback = { modelSlot: level.slot, model: level.model, thinking: level.thinking };
   }
   const env = options.env ?? process.env;
-  const command = (env.PATH ?? "").split(path.delimiter)
+  const places = (env.PATH ?? "").split(path.delimiter);
+  const command = (kind === "agy" ? [...places.filter(path.isAbsolute), path.join(options.homeDir ?? os.homedir(), ".local", "bin")] : places)
     .filter(Boolean)
     .map((directory) => path.resolve(directory, kind))
     .find((candidate) => {

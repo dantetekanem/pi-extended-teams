@@ -13,6 +13,9 @@ import { createCombinedSessionCost } from "./team/session-cost.js";
 import { buildRoster as buildTeamRoster, formatRosterForPrompt, releaseAllClaimsForAgent, requireTeamContext as resolveTeamContext, requireWriteAgentTeam as resolveWriteAgentTeam } from "./team/roster.js";
 import { createWriterScreenState, registerWriterScreenShortcut, removeWriterScreenTab, upsertWriterScreenTab, type ActiveWriterTab } from "./team/writer-screens.js";
 import { registerFavoriteModelsCommand } from "./ui/favorite-models-command.js";
+import { registerTiersCommand } from "./ui/tiers-command.js";
+import { createChoiceRuntime } from "./choice/choice-runtime.js";
+import { tierLabel } from "../src/choice/tiers";
 import { registerExtensionsCommand } from "./ui/extensions-command.js";
 import { registerOnboardingCommand } from "./ui/onboarding-command.js";
 import { registerCheckpointsCommand } from "./ui/checkpoints-command.js";
@@ -60,6 +63,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
   const extensionInstanceId = generateExtensionInstanceId();
   const envTeamName = process.env.PI_TEAM_NAME;
   const combinedSessionCost = isTeammate ? undefined : createCombinedSessionCost(pi);
+  const choices = isTeammate ? undefined : createChoiceRuntime();
 
   // Teammates are explicitly bound by PI_TEAM_NAME. Lead sessions are adopted
   // later at session_start only when the persisted Pi session id matches.
@@ -352,14 +356,14 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
     isExternal = false
   ): string {
     if (isExternal) {
-      return [`(${name})`, modelSlot, "external agent running", elapsed].filter(Boolean).join(" · ");
+      return [`(${name})`, tierLabel(modelSlot), "external agent running", elapsed].filter(Boolean).join(" · ");
     }
     const shortModel = model ? model.split("/").pop() || model : "";
     const modelAndThinking = [shortModel, thinking].filter(Boolean).join("/");
     const identity = modelAndThinking ? `(${name}) ${modelAndThinking}` : `(${name})`;
     const helperSuffix = activeReadHelperCount > 0 ? `+${activeReadHelperCount}` : undefined;
     const progress = latestProgress ? formatAnimatedProgress(latestProgress, now) : undefined;
-    return [identity, helperSuffix, modelSlot, elapsed, contextUsage, progress].filter(Boolean).join(" · ");
+    return [identity, helperSuffix, tierLabel(modelSlot), elapsed, contextUsage, progress].filter(Boolean).join(" · ");
   }
 
   function refreshInProcessAgentUsage(agent: RunningReadAgent, now: number): void {
@@ -795,7 +799,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
       const idleNudgeMessage = getIdleReadAgentNudgeMessage(agent, status);
       if (idleNudgeMessage) idleNudgeMessages.push(idleNudgeMessage);
       const modelLabel = formatModelLabel(agent.model, agent.thinking);
-      const slotLabel = agent.modelSlot ? `slot:${agent.modelSlot}` : "";
+      const slotLabel = tierLabel(agent.modelSlot) ?? "";
       const contextUsage = formatRunningContextUsage(agent.contextUsage);
       const detail = [modelLabel, slotLabel, elapsed, contextUsage, status.detail].filter(Boolean).join(" · ");
       countStatus(status.label);
@@ -807,7 +811,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
       const elapsed = formatElapsed(now - (runtimeStatus.startedAt || member.joinedAt));
       const modelLabel = formatModelLabel(member.model, member.thinking);
       const modelSlot = canonicalPersistedModelSlot(member.modelSlot);
-      const slotLabel = modelSlot ? `slot:${modelSlot}` : "";
+      const slotLabel = tierLabel(modelSlot) ?? "";
       const contextUsage = formatRunningContextUsage(runtimeStatus.contextUsage);
       const screen = member.tmuxPaneId ? (member.windowId ? `${member.windowId}/${member.tmuxPaneId}` : member.tmuxPaneId) : "";
       const action = runtimeOnlyActionLabel(runtimeStatus);
@@ -847,7 +851,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
       const elapsed = formatElapsed(now - (runtimeStatus.startedAt || member.joinedAt));
       const modelLabel = formatModelLabel(member.model, member.thinking);
       const modelSlot = canonicalPersistedModelSlot(member.modelSlot);
-      const slotLabel = modelSlot ? `slot:${modelSlot}` : "";
+      const slotLabel = tierLabel(modelSlot) ?? "";
       const contextUsage = formatRunningContextUsage(runtimeStatus.contextUsage);
       const action = runtimeOnlyActionLabel(runtimeStatus);
       const heartbeat = runtimeOnlyHeartbeatDetail(runtimeStatus, now);
@@ -865,7 +869,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
       const idleNudgeMessage = getIdleReadAgentNudgeMessage(agent, status);
       if (idleNudgeMessage) idleNudgeMessages.push(idleNudgeMessage);
       const modelLabel = formatModelLabel(agent.model, agent.thinking);
-      const slotLabel = agent.modelSlot ? `slot:${agent.modelSlot}` : "";
+      const slotLabel = tierLabel(agent.modelSlot) ?? "";
       const contextUsage = formatRunningContextUsage(agent.contextUsage);
       const detail = [modelLabel, slotLabel, elapsed, contextUsage, status.detail].filter(Boolean).join(" · ");
       countStatus(status.label);
@@ -1319,6 +1323,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
     agentName,
     getTeamName: () => teamName,
     setSessionCtx,
+    choiceMessage: choices ? () => choices.message() : undefined,
     terminal,
     quietTrigger,
     startLeadInboxPolling,
@@ -1407,6 +1412,11 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
   }
 
   registerFavoriteModelsCommand(pi);
+  if (choices) {
+    registerTiersCommand(pi);
+    for (const event of ["session_start", "session_compact", "session_tree"] as const) (pi.on as any)(event, () => { choices.forget(); void choices.refresh(); });
+    pi.on("turn_end", () => { void choices.refresh(); });
+  }
   registerExtensionsCommand(pi);
   if (!isTeammate) registerOnboardingCommand(pi);
   if (!isTeammate) registerCheckpointsCommand(pi);
@@ -1450,6 +1460,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
       },
       pendingChildController,
       beginCostRun: combinedSessionCost?.begin,
+      onRunEnded: choices?.settled,
     };
   }
 
@@ -1478,6 +1489,7 @@ function createExecutionRuntime(pi: ExtensionAPI, host?: ReturnType<typeof creat
     getSessionCtx: () => sessionCtx,
     setSessionCtx,
     pendingChildController,
+    choices,
     isHostAttached: () => !host || host.ready,
     waitForHost: () => host?.whenAttached() ?? Promise.resolve(),
   });

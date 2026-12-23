@@ -52,6 +52,9 @@ import {
 
 import { publicTeamToolMetadata } from "./public-team-tools";
 import { resolveExternalHarness } from "../../src/utils/external-harness-config";
+import { agyBinding, expectedAgySlot } from "../../src/utils/agy-profile";
+import { isTier, slotFor, tierOfSlot, TIERS, type TierModel } from "../../src/choice/tiers";
+import type { ChoiceRuntime } from "../choice/choice-runtime";
 import { runExternalAgent } from "../agents/external-agent";
 import { formatPeerPlan } from "../team/roster";
 
@@ -85,6 +88,8 @@ export interface TeamToolsOptions {
   getSessionCtx?(): any;
   setSessionCtx?(ctx: any): void;
   pendingChildController?: PendingChildController;
+  /** Follows what became of each choice. Absent in tests and hosts that do not keep one. */
+  choices?: Pick<ChoiceRuntime, "track" | "runNamed" | "replaced" | "news">;
   isHostAttached?(): boolean;
   waitForHost?(): Promise<void>;
 }
@@ -112,11 +117,17 @@ export interface TeamToolsRuntime {
   resumeQueues(): void;
 }
 
+/** Carries the main agent's own pick through admission. A symbol, so no caller can pass one as an argument. */
+const PICKED_MODEL = Symbol("picked tier model");
+interface EarlierAgent { name: string; runId: string | undefined }
+
 interface SpawnTeammateOptions {
   peerPlan?: string;
   once?: boolean;
   signal?: AbortSignal;
   completionGroup?: CompletionGroupBinding;
+  /** Keep an explicit native binding through asynchronous group admission. */
+  agySnapshot?: Member["externalHarness"];
   nestedParent?: {
     teamName: string;
     name: string;
@@ -186,8 +197,48 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     const forbidden = ["model", "thinking", "role", "harness"].filter((key) => hasOwnParam(params, key));
     if (forbidden.length === 0) return;
     throw new Error(
-      `${context} must use model_slot only. Do not pass ${forbidden.join(", ")}; choose an intent tier. Configured favorites are optional; see README.md for tier examples.`
+      `${context} takes a tier, and a model only by the name it has in that tier. Do not pass ${forbidden.join(", ")} on its own.`
     );
+  }
+
+  /** Turns `tier`, `can_edit` and `model` into the slot a run is admitted by, with the picked model beside it. */
+  function withTier(params: any, context: string): any {
+    if (!hasOwnParam(params, "tier")) {
+      if (hasOwnParam(params, "can_edit")) throw new Error(`${context} needs a tier with can_edit.`);
+      return params;
+    }
+    if (hasOwnParam(params, "model_slot")) throw new Error(`${context} takes a tier or the older model_slot, not both.`);
+    const { tier, can_edit: canEdit, model, ...rest } = params;
+    if (!isTier(tier)) throw new Error(`${context} requires a tier: ${TIERS.join(", ")}.`);
+    if (canEdit !== undefined && typeof canEdit !== "boolean") throw new Error(`${context} can_edit must be true or false.`);
+    const next = { ...rest, model_slot: slotFor(tier, canEdit === true) };
+    if (model === undefined) return next;
+    const models = loadSettings().tiers[tier];
+    const picked = models.find(entry => entry.name === String(model).trim().toLowerCase());
+    if (!picked) {
+      throw new Error(`${context}: tier ${tier} has no model "${String(model)}". ${models.length ? `It has: ${models.map(entry => entry.name).join(", ")}.` : "It has none, so leave model out to use the lead's own."}`);
+    }
+    return { ...next, [PICKED_MODEL]: picked };
+  }
+
+  const pickedModel = (params: any): TierModel | undefined => params?.[PICKED_MODEL];
+
+  /** Who had this job before, looked up before the new agent starts because it may take the same name. */
+  function earlierAgent(replaces: unknown): EarlierAgent | undefined {
+    if (typeof replaces !== "string" || !replaces.trim()) return undefined;
+    return { name: replaces.trim(), runId: options.choices?.runNamed(replaces) };
+  }
+
+  /** Marks jobs that are being done again, and says what changed for the next choice. */
+  function choiceNotes(earlier: ReadonlyArray<EarlierAgent | undefined>): string {
+    if (!options.choices) return "";
+    const unknown: string[] = [];
+    for (const agent of earlier) {
+      if (agent?.runId) options.choices.replaced(agent.runId);
+      else if (agent) unknown.push(agent.name);
+    }
+    const notes = [unknown.length ? `No earlier agent named ${unknown.join(", ")} in this session, so nothing was marked as replaced.` : "", options.choices.news() ?? ""];
+    return notes.filter(Boolean).map(note => `\n\n${note}`).join("");
   }
 
   function requireSpawnLevel(params: any, context: string): CanonicalFavoriteModelSlot {
@@ -197,33 +248,49 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     }
     const slot = normalizeFavoriteModelSlot(params?.model_slot);
     if (!slot) {
-      throw new Error(
-        `${context} requires a model_slot intent tier: ${FAVORITE_MODEL_SLOTS.join(", ")}. Unconfigured tiers inherit the current lead model and thinking; see README.md for examples.`
-      );
+      throw new Error(`${context} requires a tier: ${TIERS.join(", ")}.`);
     }
     return slot;
   }
 
   function externalHarnessForSpawn(params: any, ctx: any) {
     const slot = requireSpawnLevel(params, "spawn_agent");
-    const harness = loadSettings().favoriteModels[slot]?.harness;
-    if (harness === undefined) return undefined;
+    const picked = pickedModel(params);
+    // The launch snapshot binds the slot's own model. A model the main agent named is its own binding.
+    const expected = picked ? undefined : expectedAgySlot(slot);
+    const mismatched = () => new Error(`Native Antigravity routing for ${slot} no longer matches its saved binding; no fallback was attempted.`);
+    const harness = picked ? picked.harness : loadSettings().favoriteModels[slot]?.harness;
+    if (harness === undefined) {
+      if (expected) throw mismatched();
+      return undefined;
+    }
     if (hasNativeChildPolicy(ctx?.sessionManager)) throw new Error("Native child policy cannot admit an external harness.");
     if (!harness.trim()) throw new Error(`Favorite tier "${slot}" harness must name an external profile.`);
     if (shouldSuppressLeadReportInjection({ metadata: operationMetadataFromParams(params) })) {
       throw new Error("External harnesses do not support workflow-owned report suppression.");
     }
-    const unsupported = ["checks", "repair", "checkpoint", "continue_from", "completion_group"].filter(key => params[key] !== undefined);
+    const unsupported = ["checks", "repair", "checkpoint", "continue_from"].filter(key => params[key] !== undefined);
     if (params.allow_nested_read_agents === true) unsupported.push("allow_nested_read_agents");
     if (unsupported.length) throw new Error(`External harnesses do not support ${unsupported.join(", ")}.`);
-    return resolveExternalHarness(harness, { modelSlot: slot });
+    const profile = resolveExternalHarness(harness, { modelSlot: slot });
+    if (expected) {
+      if (profile.kind !== "agy") throw mismatched();
+      const { model, effort } = agyBinding(profile.args);
+      if (expected.model !== model || expected.effort !== effort) throw mismatched();
+    }
+    if (profile.kind === "agy") {
+      if (params.session_context === "lazy" || params.plan_mode_required === true) throw new Error("Native Antigravity slots do not admit Pi context lending or a Pi plan-mode requirement.");
+    } else {
+      if (params.completion_group !== undefined) throw new Error("External harnesses do not support completion_group.");
+    }
+    return profile;
   }
 
   function configuredFavoriteModelForSpawn(params: any, ctx: any, context = "spawn_agent"): string | undefined {
     const slot = requireSpawnLevel(params, context);
     if (externalHarnessForSpawn(params, ctx)) return undefined;
     const settings = loadSettings({ projectDir: params.cwd || ctx.cwd });
-    const configured = settings.favoriteModels[slot];
+    const configured = pickedModel(params) ?? settings.favoriteModels[slot];
     if (configured?.model && configured.thinking) return configured.model;
 
     const currentModel = getCurrentQualifiedModel(ctx);
@@ -238,15 +305,23 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
   function requireNestedReadSpawnLevel(params: any, context: string): NestedReadModelSlot {
     rejectDirectModelSelection(params, context);
     if (!NESTED_READ_MODEL_SLOTS.includes(params?.model_slot)) {
-      throw new Error(`${context} requires a canonical read-* model_slot: ${NESTED_READ_MODEL_SLOTS.join(", ")}.`);
+      throw new Error(`${context} requires a tier: ${TIERS.join(", ")}. Helpers only read.`);
     }
     return params.model_slot;
+  }
+
+  /** A helper only reads, so its tier alone names its slot. */
+  function nestedTier(params: any): any {
+    if (!hasOwnParam(params, "tier")) return params;
+    const { tier, ...rest } = params;
+    if (!isTier(tier)) throw new Error(`A read helper requires a tier: ${TIERS.join(", ")}.`);
+    return { ...rest, model_slot: slotFor(tier, false) };
   }
 
   function rejectUnexpectedNestedParams(params: any, allowed: readonly string[], context: string): void {
     const unexpected = Object.keys(params || {}).filter((key) => !allowed.includes(key));
     if (unexpected.length > 0) {
-      throw new Error(`${context} accepts only ${allowed.join(", ")}; do not pass ${unexpected.join(", ")}.`);
+      throw new Error(`${context} accepts only ${allowed.map(key => key === "model_slot" ? "tier" : key).join(", ")}; do not pass ${unexpected.join(", ")}.`);
     }
   }
 
@@ -275,6 +350,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
       resolvedCategory: category,
       requestedModelSlot: canonicalPersistedModelSlot(params.model_slot) ?? null,
       modelSlot: canonicalPersistedModelSlot(member.modelSlot) ?? null,
+      tier: tierOfSlot(member.modelSlot) ?? null,
       ...(member.externalHarness ? { harness: member.externalHarness.name, harnessKind: member.externalHarness.kind } : {}),
       sessionContext: member.sessionContext ?? "none",
       sessionContextAvailable: null,
@@ -1096,8 +1172,8 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
   }
 
   async function spawnTeammate(params: any, ctx: any, spawnOptions: SpawnTeammateOptions = {}): Promise<{ content: any[]; details: any }> {
-    const externalHarness = externalHarnessForSpawn(params, ctx);
-    if (externalHarness && spawnOptions.completionGroup) throw new Error("External harnesses do not support completion groups.");
+    const externalHarness = spawnOptions.agySnapshot ?? externalHarnessForSpawn(params, ctx);
+    if (externalHarness && externalHarness.kind !== "agy" && spawnOptions.completionGroup) throw new Error("External harnesses do not support completion groups.");
     const checkpointAssignment = createCheckpointAssignment(params.checkpoint, params.prompt, params.continue_from);
     const assignedChecks = normalizeCheckPolicy(params.checks);
     const repairPolicy = normalizeRepairPolicy(params.repair);
@@ -1212,11 +1288,13 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
       }
     }
 
-    const settings = loadSettings({ projectDir: cwd });
+    const loaded = loadSettings({ projectDir: cwd });
     const modelSlot = spawnOptions.nestedParent
       ? requireNestedReadSpawnLevel(params, `Nested read agent ${safeName}`)
       : requireSpawnLevel(params, `Agent ${safeName}`);
     const role: AgentRole = roleForFavoriteModelSlot(modelSlot);
+    const picked = pickedModel(params);
+    const settings = picked ? { ...loaded, favoriteModels: { ...loaded.favoriteModels, [modelSlot]: { model: picked.model, thinking: picked.thinking } } } : loaded;
     const configuredFavorite = settings.favoriteModels[modelSlot];
     const requestedFavoriteModel = configuredFavorite?.model && configuredFavorite.thinking ? configuredFavorite.model : undefined;
     const currentModel = getCurrentQualifiedModel(ctx);
@@ -1258,7 +1336,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
       peerPlan: spawnOptions.peerPlan ?? formatPeerPlan(spawnOptions.nestedParent?.name ?? "team-lead", [
         ...teamConfig.members.filter(peer => peer.name !== "team-lead" && peer.isActive !== false),
         ...readQueue(safeTeamName).map(queued => queued.member),
-        { name: safeName, prompt: params.prompt, modelSlot },
+        { name: safeName, modelSlot },
       ]),
       color: role === "read" ? "cyan" : "blue",
       thinking: chosenThinking,
@@ -1283,6 +1361,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
       if (removed.some(item => item.groupSettlement)) await Promise.all(removed.map(item => item.groupSettlement));
     }
     if (lifecycleProbeCleanedUp) throw new Error("Agent session is closing; admission cancelled.");
+    if (!spawnOptions.nestedParent) options.choices?.track(member);
     const capacity = role === "write" ? settings.writeAgents : settings.readAgents;
     const activeCount = activeAgentCount(safeTeamName, role, true);
     if (activeCount >= capacity.maxConcurrent) {
@@ -1311,7 +1390,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     options.renderReadAgentStatus();
     const debugSuffix = debugLogPath ? ` Debug log: ${debugLogPath}.` : "";
     return {
-      content: [{ type: "text", text: `${role === "write" ? "Edit agent" : "Read teammate"} ${params.name} ${externalHarness ? `is starting ${externalHarness.kind} in Herdr` : "started in-process and is followable from Pi"}.${debugSuffix}` }],
+      content: [{ type: "text", text: `${role === "write" ? "Edit agent" : "Read teammate"} ${params.name} ${externalHarness ? externalHarness.kind === "agy" ? "is starting native Antigravity" : `is starting ${externalHarness.kind} in Herdr` : "started in-process and is followable from Pi"}.${debugSuffix}` }],
       details: spawnResolutionDetails(member, params, resolved, {
         mode: externalHarness ? "external-harness" : "in-process", terminalId: null, queued: false, debugLogPath, sessionContextAvailable,
       }),
@@ -1419,22 +1498,26 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     if (options.isTeammate) throw new Error("Only the lead session can spawn agents.");
     if (!ctx) throw new Error("No active Pi session context is available for spawn_agent.");
 
-    externalHarnessForSpawn(params, ctx);
+    const { replaces, ...assignment } = withTier(params, "spawn_agent");
+    params = assignment;
+    const earlier = earlierAgent(replaces);
+    const initialHarness = externalHarnessForSpawn(params, ctx);
+    const agySnapshot = initialHarness?.kind === "agy" ? initialHarness : undefined;
     params = { ...params, checkpoint: createCheckpointAssignment(params.checkpoint, params.prompt, params.continue_from)?.policy };
     const name = paths.sanitizeName(params.continue_from === undefined ? params.name || generatedAgentName() : freshContinuationName(params.name || "agent"));
-    const sessionDefaultModel = configuredFavoriteModelForSpawn(params, ctx);
+    const sessionDefaultModel = agySnapshot ? undefined : configuredFavoriteModelForSpawn(params, ctx);
     const sessionName = await ensureCurrentSessionAgentGroup(ctx, sessionDefaultModel);
     const result = await spawnTeammate({
       ...params,
       name,
       team_name: sessionName,
-    }, ctx, { allowNestedReadAgents: params.allow_nested_read_agents === true, signal });
+    }, ctx, { allowNestedReadAgents: params.allow_nested_read_agents === true, signal, agySnapshot });
 
     const outcome = result.details.queued
       ? `Agent ${name} queued at position ${result.details.queuePosition}.`
       : `Agent ${name} started (${result.details.role}, ${result.details.mode || "in-process"}).`;
     return {
-      content: [{ type: "text", text: `${outcome}\n${AGENT_WAIT_CONTRACT}` }],
+      content: [{ type: "text", text: `${outcome}\n${AGENT_WAIT_CONTRACT}${choiceNotes([earlier])}` }],
       details: { ...result.details, name, session: sessionName },
     };
   }
@@ -1442,12 +1525,12 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
   const nestedReadAgentParams = {
     name: Type.Optional(Type.String({ description: "Stable child name. Defaults to a generated name." })),
     prompt: Type.String({ description: "Read-only assignment and required report shape." }),
-    model_slot: StringEnum(NESTED_READ_MODEL_SLOTS, { description: "Required canonical read-* intent tier." }),
+    tier: StringEnum(TIERS, { description: "How hard the question is." }),
   };
   const nestedSwarmAgentParams = {
     name: Type.Optional(Type.String({ description: "Stable child name. Defaults to a generated name." })),
     prompt: Type.String({ description: "Read-only assignment and required report shape." }),
-    model_slot: Type.Optional(StringEnum(NESTED_READ_MODEL_SLOTS, { description: "Canonical read-* tier, or inherit defaults.model_slot." })),
+    tier: Type.Optional(StringEnum(TIERS, { description: "How hard the question is, or inherit defaults.tier." })),
   };
 
   function spawnNestedReadAgent(params: any, binding: NestedReadAgentToolBinding, context = "spawn_agent", peerPlan?: string) {
@@ -1460,6 +1543,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
     context = "spawn_agent",
     peerPlan?: string,
   ): Promise<{ content: any[]; details: any }> {
+    params = nestedTier(params);
     rejectUnexpectedNestedParams(params, ["name", "prompt", "model_slot"], context);
     requireNestedReadSpawnLevel(params, context);
     if (options.isHostAttached?.() === false) await options.waitForHost?.();
@@ -1504,7 +1588,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
       {
         name: "spawn_agent",
         label: "Spawn Read Agent",
-        description: "Spawn one depth-1 read-only child in this writer's team and cwd. Only canonical read-* model_slot values are accepted. The child reports back to this writer and cannot delegate.",
+        description: "Spawn one depth-1 read-only child in this writer's team and cwd. The child reports back to this writer and cannot delegate.",
         parameters: Type.Object(nestedReadAgentParams, { additionalProperties: false }),
         async execute(_toolCallId: string, params: any) {
           return spawnNestedReadAgent(params, binding);
@@ -1516,19 +1600,21 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
         description: "Spawn any number of depth-1 read-only children in this writer's team and cwd, subject to the team's global read capacity and queue. Children report back to this writer and cannot delegate.",
         parameters: Type.Object({
           defaults: Type.Optional(Type.Object({
-            model_slot: Type.Optional(StringEnum(NESTED_READ_MODEL_SLOTS, { description: "Shared canonical read-* tier." })),
+            tier: Type.Optional(StringEnum(TIERS, { description: "Shared tier." })),
           }, { additionalProperties: false })),
           agents: Type.Array(Type.Object(nestedSwarmAgentParams, { additionalProperties: false }), { description: "Read-only child assignments." }),
         }, { additionalProperties: false }),
         async execute(_toolCallId: string, params: any) {
           rejectUnexpectedNestedParams(params, ["defaults", "agents"], "spawn_swarm_agents");
-          rejectUnexpectedNestedParams(params.defaults || {}, ["model_slot"], "spawn_swarm_agents defaults");
+          const defaults = nestedTier(params.defaults || {});
+          rejectUnexpectedNestedParams(defaults, ["model_slot"], "spawn_swarm_agents defaults");
           if (!Array.isArray(params.agents) || params.agents.length === 0) {
             throw new Error("spawn_swarm_agents requires at least one read-only child.");
           }
-          const mergedAgents = params.agents.map((agent: any, index: number) => {
+          const mergedAgents = params.agents.map((input: any, index: number) => {
+            const agent = nestedTier(input);
             rejectUnexpectedNestedParams(agent, ["name", "prompt", "model_slot"], `spawn_swarm_agents agent ${index + 1}`);
-            const merged = mergeSwarmAgentParams(params.defaults || {}, agent);
+            const merged = mergeSwarmAgentParams(defaults, agent);
             requireNestedReadSpawnLevel(merged, `spawn_swarm_agents agent ${merged.name || index + 1}`);
             return merged;
           });
@@ -1537,7 +1623,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
           const names = mergedAgents.map((agent: any, index: number) => paths.sanitizeName(agent.name || generatedAgentName(index)));
           requireUniquePeerNames(names);
           const peerPlan = formatPeerPlan(binding.parent.name, mergedAgents.map((agent: any, index: number) => ({
-            name: names[index], prompt: agent.prompt, modelSlot: agent.model_slot,
+            name: names[index], modelSlot: agent.model_slot,
           })));
           const spawned: any[] = [];
           const failed: Array<{ name: string; error: string }> = [];
@@ -1578,23 +1664,29 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
         if (options.isTeammate) throw new Error("Only the lead session can spawn agents.");
         if (!ctx) throw new Error("No active Pi session context is available for spawn_swarm_agents.");
         rejectDirectModelSelection(params, "spawn_swarm_agents");
-        rejectDirectModelSelection(params.defaults, "spawn_swarm_agents defaults");
+        const defaultsHaveTier = hasOwnParam(params.defaults, "tier");
+        if (!defaultsHaveTier) rejectDirectModelSelection(params.defaults, "spawn_swarm_agents defaults");
         if (!Array.isArray(params.agents) || params.agents.length === 0) throw new Error("spawn_swarm_agents requires at least one agent.");
 
         const groupPolicy = normalizeCompletionGroupPolicy(params.completion_group);
         const sessionId = getPiSessionId(ctx);
         if (groupPolicy && (!sessionId || !_toolCallId?.trim())) throw new Error("Completion groups require a bound session and runtime submission identity.");
+        const agySnapshots: Array<Member["externalHarness"]> = [];
+        const earlierAgents: Array<EarlierAgent | undefined> = [];
         const mergedAgents = params.agents.map((agent: any, index: number) => {
-          rejectDirectModelSelection(agent, `spawn_swarm_agents agent ${index + 1}`);
-          const merged = mergeSwarmAgentParams(params.defaults || {}, agent);
-          externalHarnessForSpawn({ ...merged, ...(groupPolicy ? { completion_group: groupPolicy } : {}) }, ctx);
+          const label = `spawn_swarm_agents agent ${index + 1}`;
+          if (!defaultsHaveTier && !hasOwnParam(agent, "tier")) rejectDirectModelSelection(agent, label);
+          const { replaces, ...merged } = withTier(mergeSwarmAgentParams(params.defaults || {}, agent), label);
+          earlierAgents.push(earlierAgent(replaces));
+          const profile = externalHarnessForSpawn({ ...merged, ...(groupPolicy ? { completion_group: groupPolicy } : {}) }, ctx);
+          agySnapshots[index] = profile?.kind === "agy" ? profile : undefined;
           merged.checkpoint = createCheckpointAssignment(merged.checkpoint, merged.prompt, merged.continue_from)?.policy;
           if (merged.continue_from !== undefined) merged.name = freshContinuationName(merged.name || "agent", JSON.stringify([sessionId, _toolCallId, index, merged.continue_from]));
           return merged;
         });
-        const defaultModel = configuredFavoriteModelForSpawn(mergedAgents[0], ctx, "spawn_swarm_agents");
+        const defaultModel = agySnapshots[0] ? undefined : configuredFavoriteModelForSpawn(mergedAgents[0], ctx, "spawn_swarm_agents");
         for (let index = 0; index < mergedAgents.length; index += 1) {
-          configuredFavoriteModelForSpawn(mergedAgents[index], ctx, `spawn_swarm_agents agent ${mergedAgents[index].name || index + 1}`);
+          if (!agySnapshots[index]) configuredFavoriteModelForSpawn(mergedAgents[index], ctx, `spawn_swarm_agents agent ${mergedAgents[index].name || index + 1}`);
         }
         const sessionName = await ensureCurrentSessionAgentGroup(ctx, defaultModel);
         const names = mergedAgents.map((agent: any, index: number) => paths.sanitizeName(agent.name || (groupPolicy
@@ -1627,7 +1719,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
           };
         }
         const peerPlan = formatPeerPlan("team-lead", mergedAgents.map((agent: any, index: number) => ({
-          name: names[index], prompt: agent.prompt, modelSlot: agent.model_slot,
+          name: names[index], modelSlot: agent.model_slot,
         })));
         const spawned: any[] = [];
         const failed: Array<{ name: string; error: string }> = [];
@@ -1640,7 +1732,7 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
               ...merged,
               name,
               team_name: sessionName,
-            }, ctx, { peerPlan, allowNestedReadAgents: merged.allow_nested_read_agents === true, completionGroup: group?.binding(index), signal: _signal });
+            }, ctx, { peerPlan, allowNestedReadAgents: merged.allow_nested_read_agents === true, completionGroup: group?.binding(index), signal: _signal, agySnapshot: agySnapshots[index] });
             spawned.push({ ...result.details, name });
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
@@ -1657,7 +1749,8 @@ export function registerTeamTools(pi: any, options: TeamToolsOptions): TeamTools
         for (const item of spawned) lines.push(`- ${item.name}: ${item.queued ? `queued at position ${item.queuePosition}` : `${item.role}, ${item.mode || "in-process"}`}`);
         for (const item of failed) lines.push(`- ${item.name}: failed — ${item.error}`);
         lines.push(AGENT_WAIT_CONTRACT);
-        return { content: [{ type: "text", text: lines.join("\n") }], details: { session: sessionName, spawned, failed,
+        const notes = choiceNotes(earlierAgents.filter((_name, index) => !failed.some(item => item.name === names[index])));
+        return { content: [{ type: "text", text: `${lines.join("\n")}${notes}` }], details: { session: sessionName, spawned, failed,
           ...(group ? { completionGroup: { groupId: group.groupId, journalPath: group.journalPath } } : {}) } };
       });
     },

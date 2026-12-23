@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import { tierLabel } from "../../src/choice/tiers";
 import { listCheckpointRecords, retireCheckpoint } from "../../src/results/specialist-checkpoint";
 
 export function registerCheckpointsCommand(pi: ExtensionAPI): void {
@@ -10,7 +11,7 @@ export function registerCheckpointsCommand(pi: ExtensionAPI): void {
         if (!input || input === "list") {
           const { records, errors } = listCheckpointRecords();
           const lines = records.map(record => record.state === "ready"
-            ? `${record.id} | ${record.author.agentName} | ${record.author.modelSlot} | ${record.expiresAt <= Date.now() ? "expired" : "ready"} | expires ${new Date(record.expiresAt).toISOString()}`
+            ? `${record.id} | ${record.author.agentName} | ${tierLabel(record.author.modelSlot)} | ${record.expiresAt <= Date.now() ? "expired" : "ready"} | expires ${new Date(record.expiresAt).toISOString()}`
             : `${record.id} | ${record.state}`);
           ctx.ui.notify(lines.join("\n") || "No specialist checkpoints saved.", "info");
           for (const error of errors) ctx.ui.notify(error.message, "warning");

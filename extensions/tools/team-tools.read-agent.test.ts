@@ -12,9 +12,9 @@ import * as writeQueue from "../../src/utils/write-queue.js";
 import * as messaging from "../../src/utils/messaging.js";
 import type { Member } from "../../src/utils/models.js";
 import type { RunningReadAgent } from "../runtime/types.js";
-import { ACCEPTED_FAVORITE_MODEL_SLOTS, FAVORITE_MODEL_SLOTS } from "../../src/utils/settings.js";
+import { TIERS } from "../../src/choice/tiers.js";
+import { createChoiceRuntime } from "../choice/choice-runtime.js";
 import { readLifecycleTombstone } from "../../src/utils/lifecycle-tombstone.js";
-import { NESTED_READ_MODEL_SLOTS } from "../runtime/nested-read-agents.js";
 import { closePersistedRecipient } from "../team/recipient-closure.js";
 import { createPendingChildController } from "../runtime/pending-child-controller.js";
 import { CompletionGroup, type CompletionGroupState } from "../../src/results/completion-group.js";
@@ -370,7 +370,7 @@ describe("public agent spawn tools", () => {
       ...(failure === "workflow" ? { metadata: { workflowRunId: "workflow" } } : {}),
       ...(failure === "nested read" ? { allow_nested_read_agents: true } : {}),
     };
-    const message = failure === "unknown slot" ? `spawn_agent requires a model_slot intent tier: ${FAVORITE_MODEL_SLOTS.join(", ")}. Unconfigured tiers inherit the current lead model and thinking; see README.md for examples.`
+    const message = failure === "unknown slot" ? `spawn_agent requires a tier: ${TIERS.join(", ")}.`
       : failure === "workflow" ? "External harnesses do not support workflow-owned report suppression."
       : failure === "missing profile" ? "External harness profile missing"
       : `External harnesses do not support ${failure === "native checks" ? "checks" : "allow_nested_read_agents"}.`;
@@ -405,6 +405,34 @@ describe("public agent spawn tools", () => {
     expect(member.model).toBeUndefined();
     if (mode.startsWith("nested")) expect(member.parentLifecycleRunId).toBeTruthy();
     else expect(mode === "swarm" ? response.details.spawned[0].mode : response.details.mode).toBe("external-harness");
+  });
+
+  it("routes explicitly selected native agy roles and grouped swarms without a Herdr pane or a Pi fallback", async () => {
+    vi.stubEnv("HERDR_ENV", "");
+    vi.spyOn(externalProfiles, "resolveExternalHarness").mockReturnValue({ name: "native-agy", kind: "agy", command: "/bin/agy", args: ["--model", "gemini-4-neon", "--effort", "xhigh"], instructions: "" });
+    writeGlobalSettings({ favoriteModels: { "read-analyze": { harness: "native-agy" }, "write-system": { harness: "native-agy" } } });
+    const external = vi.fn(async (_team: string, _member: Member) => {});
+    const harness = registerTools({ runExternalAgent: external });
+    const ctx = makeCtx();
+    const spawn = (name: string, params: object) => harness.tools.get(name)!.execute(name, params, new AbortController().signal, undefined, ctx);
+    await spawn("spawn_agent", { name: "first", prompt: "Read the fixture", model_slot: "read-analyze" });
+    await spawn("spawn_swarm_agents", { agents: [{ name: "second", prompt: "Edit the fixture", model_slot: "write-system" }], completion_group: { delivery: "all-settled" } });
+    expect(external.mock.calls.map(([, member]) => [member.name, member.role, member.externalHarness?.kind, !!member.completionGroup])).toEqual([
+      ["first", "read", "agy", false], ["second", "write", "agy", true],
+    ]);
+    expect(harness.runReadAgentInProcess).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, "different-profile"])("refuses a changed native projection without starting a Pi child (%s)", async replacement => {
+    vi.stubEnv("PI_TEAMS_AGY_SLOTS", JSON.stringify({ "read-analyze": { model: "gemini-4-neon", effort: "xhigh" } }));
+    writeGlobalSettings({ favoriteModels: { "read-analyze": replacement ? { harness: replacement } : { model: "provider/model", thinking: "high" } } });
+    const resolved = vi.spyOn(externalProfiles, "resolveExternalHarness").mockReturnValue({ name: "different-profile", kind: "agy", command: "/bin/agy", args: ["--model", "gemini-4-neon", "--effort", "high"], instructions: "" });
+    const external = vi.fn(async () => {});
+    const harness = registerTools({ runExternalAgent: external });
+    await expect(harness.tools.get("spawn_agent")!.execute("changed", { name: "reader", prompt: "Inspect", model_slot: "read-analyze" }, new AbortController().signal, undefined, makeCtx())).rejects.toThrow(/saved binding; no fallback/);
+    expect(external).not.toHaveBeenCalled();
+    expect(harness.runReadAgentInProcess).not.toHaveBeenCalled();
+    expect(resolved).toHaveBeenCalledTimes(replacement ? 1 : 0);
   });
 
   it("keeps external runs in role capacity and preserves queued profile selection", async () => {
@@ -619,13 +647,17 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
     const [, firstMember, firstPrompt] = harness.runReadAgentInProcess.mock.calls[0];
     expect(firstMember.prompt).toBe("Read API contracts in src/api");
     expect(firstMember.peerPlan).toContain(secondName);
-    expect(firstPrompt).toContain("Read callers in src/client; depends on api-reader");
+    expect(firstPrompt).toContain("Read API contracts in src/api");
+    expect(firstPrompt.match(/Read API contracts in src\/api/g)).toHaveLength(1);
+    expect(firstPrompt).not.toContain("Read callers in src/client; depends on api-reader");
     expect(firstPrompt).toContain("api-reader");
     harness.completions.get("api-reader")!();
     await vi.waitFor(() => expect(harness.runReadAgentInProcess).toHaveBeenCalledTimes(2));
     const [, secondMember, secondPrompt] = harness.runReadAgentInProcess.mock.calls[1];
     expect(secondMember.peerPlan).toBe(firstMember.peerPlan);
     expect(secondPrompt).toContain(firstMember.peerPlan!);
+    expect(secondPrompt).toContain("Read callers in src/client; depends on api-reader");
+    expect(secondPrompt).not.toContain("Read API contracts in src/api");
   });
 
   it("rejects duplicate canonical peer names before starting a batch", async () => {
@@ -1212,42 +1244,151 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
     ]);
   });
 
-  it("publishes all canonical intent tiers, compatibility aliases, and agent-friendly defaults", () => {
+  describe("tiers with several models", () => {
+    const abort = () => new AbortController().signal;
+    const run = (harness: ReturnType<typeof registerTools>, tool: string, params: object) => {
+      const ctx = makeCtx();
+      ctx.modelRegistry.getAvailable.mockResolvedValue(["provider/model", "openai-codex/gpt-6-luna", "openai-codex/gpt-6.2-sol", "openai/gpt-6-terra"].map(id => ({ provider: id.split("/")[0], id: id.split("/")[1] })));
+      return harness.tools.get(tool)!.execute(tool, params, abort(), undefined, ctx);
+    };
+    const started = (harness: ReturnType<typeof registerTools>) => harness.runReadAgentInProcess.mock.calls.map(call => call[1]);
+    const choices = () => ({ track: vi.fn(), news: vi.fn((): string | undefined => undefined), runNamed: vi.fn((name: string): string | undefined => `run-of-${name}`), replaced: vi.fn() });
+
+    beforeEach(() => {
+      vi.spyOn(externalProfiles, "resolveExternalHarness").mockImplementation(name => ({ name: String(name), kind: "claude", command: "/bin/claude", args: ["--model", "claude-haiku-5-5"], instructions: "" }) as any);
+      writeGlobalSettings({
+        tiers: {
+          fast: [{ name: "luna", model: "openai-codex/gpt-6-luna", thinking: "low" }, { name: "haiku", harness: "haiku" }],
+          mid: [{ name: "sol", model: "openai-codex/gpt-6.2-sol", thinking: "medium" }, { name: "terra", model: "openai/gpt-6-terra", thinking: "high" }],
+        },
+        externalHarnesses: { haiku: { kind: "claude", args: ["--model", "claude-haiku-5-5"] } },
+      });
+    });
+
+    it("uses the tier's first model when none is named, and only reads", async () => {
+      const harness = registerTools();
+      const result = await run(harness, "spawn_agent", { name: "one", prompt: "Look", tier: "mid" });
+      expect(started(harness)[0]).toMatchObject({ role: "read", modelSlot: "read-review", model: "openai-codex/gpt-6.2-sol", thinking: "medium" });
+      expect(result.details).toMatchObject({ role: "read", tier: "mid" });
+    });
+
+    it("runs the named model, and edits only when asked", async () => {
+      const harness = registerTools();
+      await run(harness, "spawn_agent", { name: "one", prompt: "Fix", tier: "mid", model: "Terra", can_edit: true });
+      expect(started(harness)[0]).toMatchObject({ role: "write", modelSlot: "write-feature", model: "openai/gpt-6-terra", thinking: "high" });
+    });
+
+    it("starts a named model that belongs to another program there", async () => {
+      const external = vi.fn(async (_team: string, _member: Member) => {});
+      const harness = registerTools({ runExternalAgent: external });
+      await run(harness, "spawn_agent", { name: "one", prompt: "Look", tier: "fast", model: "haiku" });
+      expect(external.mock.calls[0][1]).toMatchObject({ role: "read", externalHarness: { name: "haiku" } });
+      expect(started(harness)).toEqual([]);
+    });
+
+    it("mixes subscriptions in one batch", async () => {
+      const external = vi.fn(async (_team: string, _member: Member) => {});
+      const harness = registerTools({ runExternalAgent: external });
+      const result = await run(harness, "spawn_swarm_agents", {
+        defaults: { tier: "fast", model: "haiku" },
+        agents: [{ name: "one", prompt: "Look" }, { name: "two", prompt: "Look" }, { name: "three", prompt: "Look", model: "luna" }, { name: "four", prompt: "Fix", tier: "mid", model: "sol", can_edit: true }],
+      });
+      expect(result.details.failed).toEqual([]);
+      expect(external.mock.calls.map(call => call[1].name)).toEqual(["one", "two"]);
+      expect(started(harness).map(member => [member.name, member.model, member.role])).toEqual([["three", "openai-codex/gpt-6-luna", "read"], ["four", "openai-codex/gpt-6.2-sol", "write"]]);
+    });
+
+    it.each([
+      [{ tier: "mid", model: "haiku" }, 'tier mid has no model "haiku". It has: sol, terra.'],
+      [{ tier: "max", model: "opus" }, "It has none, so leave model out"],
+      [{ tier: "huge" }, "requires a tier: fast, mid, high, max."],
+      [{}, "requires a tier: fast, mid, high, max."],
+      [{ tier: "mid", model_slot: "read-review" }, "takes a tier or the older model_slot, not both."],
+      [{ model_slot: "read-review", can_edit: true }, "needs a tier with can_edit."],
+      [{ model_slot: "read-review", model: "sol" }, "a model only by the name it has in that tier"],
+      [{ tier: "mid", can_edit: "yes" }, "can_edit must be true or false."],
+    ])("refuses %j before anything starts", async (params, message) => {
+      const harness = registerTools();
+      await expect(run(harness, "spawn_agent", { name: "one", prompt: "Look", ...params })).rejects.toThrow(message);
+      await expect(run(harness, "spawn_swarm_agents", { agents: [{ name: "one", prompt: "Look", ...params }] })).rejects.toThrow(message);
+      expect(started(harness)).toEqual([]);
+    });
+
+    it("uses the lead's own model for a tier with none", async () => {
+      const harness = registerTools();
+      await run(harness, "spawn_agent", { name: "one", prompt: "Look", tier: "max" });
+      expect(started(harness)[0]).toMatchObject({ modelSlot: "read-critical", model: "provider/model" });
+    });
+
+    it("tracks each agent, marks the job done again, and adds what changed to the result", async () => {
+      const facts = choices();
+      const harness = registerTools({ choices: facts } as any);
+      facts.news.mockReturnValueOnce("Agent choices, new");
+      const first = await run(harness, "spawn_agent", { name: "one", prompt: "Look", tier: "mid" });
+      const second = await run(harness, "spawn_agent", { name: "two", prompt: "Look again", tier: "mid", model: "terra", replaces: "one" });
+      expect(facts.track.mock.calls.map(call => call[0].name)).toEqual(["one", "two"]);
+      expect(facts.replaced.mock.calls).toEqual([["run-of-one"]]);
+      expect(first.content[0].text).toContain("Agent choices, new");
+      expect(second.content[0].text).not.toContain("Agent choices");
+      expect(started(harness)[1]).not.toHaveProperty("replaces");
+    });
+
+    it.each(["spawn_agent", "spawn_swarm_agents"])("marks the earlier run when %s gives the new agent the same name", async tool => {
+      const directory = path.join(root, "choices");
+      const facts = createChoiceRuntime({ directory });
+      const harness = registerTools({ choices: facts } as any);
+      const again = { name: "one", prompt: "Look", tier: "mid", replaces: "one" };
+      await run(harness, "spawn_agent", { name: "one", prompt: "Look", tier: "mid" });
+      const first = started(harness)[0].lifecycleRunId;
+      harness.completions.get("one")!();
+      await vi.waitFor(async () => expect((await teams.readConfig("session-test-session")).members.some(member => member.name === "one")).toBe(false));
+      await run(harness, tool, tool === "spawn_agent" ? again : { agents: [again] });
+      expect(started(harness)[1].lifecycleRunId).not.toBe(first);
+      const [file] = fs.readdirSync(directory);
+      expect(JSON.parse(fs.readFileSync(path.join(directory, file), "utf8"))).toMatchObject({ type: "replaced", id: first });
+    });
+
+    it("says so when the agent to replace is unknown, and still starts the new one", async () => {
+      const facts = choices();
+      facts.runNamed.mockReturnValue(undefined);
+      const harness = registerTools({ choices: facts } as any);
+      const result = await run(harness, "spawn_swarm_agents", { defaults: { tier: "mid" }, agents: [{ name: "two", prompt: "Look", replaces: "ghost" }] });
+      expect(result.content[0].text).toContain("No earlier agent named ghost");
+      expect(started(harness)).toHaveLength(1);
+    });
+  });
+
+  it("asks for one tier, a model, and whether the agent may edit", () => {
     const { tools } = registerTools();
     const spawn = tools.get("spawn_agent")!;
     const swarm = tools.get("spawn_swarm_agents")!;
-    const spawnSlot = spawn.parameters.properties.model_slot;
-    const swarmDefaultSlot = swarm.parameters.properties.defaults.properties.model_slot;
-    const swarmAgentSlot = swarm.parameters.properties.agents.items.properties.model_slot;
-    const spawnNestedOptIn = spawn.parameters.properties.allow_nested_read_agents;
-    const swarmDefaultNestedOptIn = swarm.parameters.properties.defaults.properties.allow_nested_read_agents;
-    const swarmAgentNestedOptIn = swarm.parameters.properties.agents.items.properties.allow_nested_read_agents;
-    const spawnSessionContext = spawn.parameters.properties.session_context;
-    const swarmDefaultSessionContext = swarm.parameters.properties.defaults.properties.session_context;
-    const swarmAgentSessionContext = swarm.parameters.properties.agents.items.properties.session_context;
+    const one = spawn.parameters.properties;
+    const shared = swarm.parameters.properties.defaults.properties;
+    const each = swarm.parameters.properties.agents.items.properties;
 
-    expect(FAVORITE_MODEL_SLOTS.filter((slot) => slot.startsWith("read-"))).toHaveLength(4);
-    expect(FAVORITE_MODEL_SLOTS.filter((slot) => slot.startsWith("write-"))).toHaveLength(4);
-    expect(spawnSlot.enum).toEqual(ACCEPTED_FAVORITE_MODEL_SLOTS);
-    expect(spawnSlot.default).toBe("read-review");
-    expect(swarmDefaultSlot.enum).toEqual(ACCEPTED_FAVORITE_MODEL_SLOTS);
-    expect(swarmAgentSlot.enum).toEqual(ACCEPTED_FAVORITE_MODEL_SLOTS);
-    expect(spawnNestedOptIn.default).toBe(false);
-    expect(swarmDefaultNestedOptIn.default).toBe(false);
-    expect(swarmAgentNestedOptIn.default).toBe(false);
-    expect(spawnSessionContext.enum).toEqual(["none", "lazy"]);
-    expect(spawnSessionContext.default).toBe("none");
-    expect(swarmDefaultSessionContext.enum).toEqual(["none", "lazy"]);
-    expect(swarmAgentSessionContext.enum).toEqual(["none", "lazy"]);
-    expect(spawnSessionContext.description).toContain("on demand");
-    expect(spawnNestedOptIn.description).toContain("write-feature/write-critical");
-    expect(spawnSlot.description).toContain("read-review is the normal default");
-    expect(spawnSlot.description).toContain("write-system owns a cross-cutting integration");
-    expect(spawn.description).toContain("read-analyze for connected explanation/root cause");
+    expect(one.tier.enum).toEqual(TIERS);
+    expect(one.tier.default).toBe("mid");
+    expect(shared.tier.enum).toEqual(TIERS);
+    expect(each.tier.enum).toEqual(TIERS);
+    for (const fields of [one, shared, each]) {
+      expect(fields).toHaveProperty("model");
+      expect(fields).toHaveProperty("can_edit");
+      expect(fields).not.toHaveProperty("model_slot");
+      expect(fields.session_context.enum).toEqual(["none", "lazy"]);
+      expect(fields.allow_nested_read_agents.default).toBe(false);
+    }
+    expect(one).toHaveProperty("replaces");
+    expect(each).toHaveProperty("replaces");
+    expect(shared).not.toHaveProperty("replaces");
+    expect(one.can_edit.description).toContain("only reads unless");
+    expect(one.model.description).toContain("Agent choices");
+    expect(one.session_context.default).toBe("none");
+    expect(one.session_context.description).toContain("on demand");
     expect(spawn.description).toContain("relevant goal, decisions, prior attempts");
     expect(spawn.description).toContain("session_context=lazy");
     expect(spawn.description).toContain("end the turn so the automatic report can resume you");
     expect(spawn.description).toContain("One get_agent_status snapshot is allowed");
+    expect(swarm.description).toContain("different models and subscriptions");
     expect(swarm.description).toContain("delegation-locked");
     expect(swarm.description).toContain("automatic reports");
   });
@@ -1707,7 +1848,7 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
       name: "missing-level",
       prompt: "inspect quickly",
       cwd: root,
-    }, abort, undefined, ctx)).rejects.toThrow(/requires a model_slot intent tier/);
+    }, abort, undefined, ctx)).rejects.toThrow(/requires a tier: fast, mid, high, max/);
 
     const result = await tools.get("spawn_agent")!.execute("spawn", {
       name: "unset-level",
@@ -1738,7 +1879,7 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
       cwd: root,
       model_slot: "reading-fast",
       thinking: "high",
-    }, abort, undefined, ctx)).rejects.toThrow(/must use model_slot only.*thinking/);
+    }, abort, undefined, ctx)).rejects.toThrow(/takes a tier.*thinking/);
 
     await expect(tools.get("spawn_agent")!.execute("spawn", {
       name: "role-reader",
@@ -1746,7 +1887,7 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
       prompt: "inspect quickly",
       cwd: root,
       model_slot: "reading-fast",
-    }, abort, undefined, ctx)).rejects.toThrow(/must use model_slot only.*role/);
+    }, abort, undefined, ctx)).rejects.toThrow(/takes a tier.*role/);
   });
 
   it.each(["read-review", "write-feature"])("reserves concurrent admission and drains %s overflow once", async (model_slot) => {
@@ -2247,7 +2388,7 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
       agents: [
         { name: "missing-level", prompt: "inspect a" },
       ],
-    }, abort, undefined, ctx)).rejects.toThrow(/requires a model_slot intent tier/);
+    }, abort, undefined, ctx)).rejects.toThrow(/requires a tier: fast, mid, high, max/);
 
     const result = await tools.get("spawn_swarm_agents")!.execute("swarm", {
       defaults: { cwd: root, model_slot: "read-review" },
@@ -2319,7 +2460,7 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
         { name: "a", prompt: "inspect a" },
         { name: "b", prompt: "inspect b", model: "provider/model", thinking: "xhigh" },
       ],
-    }, abort, undefined, ctx)).rejects.toThrow(/must use model_slot only.*model.*thinking/);
+    }, abort, undefined, ctx)).rejects.toThrow(/takes a tier.*model.*thinking/);
 
     expect(runReadAgentInProcess).not.toHaveBeenCalled();
   });
@@ -2335,7 +2476,7 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
       agents: [
         { name: "a", prompt: "inspect a", model_slot: "reading-hard" },
       ],
-    }, abort, undefined, ctx)).rejects.toThrow(/must use model_slot only.*model.*thinking/);
+    }, abort, undefined, ctx)).rejects.toThrow(/takes a tier.*model.*thinking/);
 
     expect(runReadAgentInProcess).not.toHaveBeenCalled();
   });
@@ -2432,9 +2573,9 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
     const nestedTools = new Map(harness.teamToolsRuntime.createNestedReadAgentTools(binding).map((tool: any) => [tool.name, tool]));
 
     expect(Array.from(nestedTools.keys()).sort()).toEqual(["get_agent_status", "spawn_agent", "spawn_swarm_agents"]);
-    expect(nestedTools.get("spawn_agent")!.parameters.properties.model_slot.enum).toEqual(NESTED_READ_MODEL_SLOTS);
-    expect(nestedTools.get("spawn_swarm_agents")!.parameters.properties.defaults.properties.model_slot.enum).toEqual(NESTED_READ_MODEL_SLOTS);
-    expect(nestedTools.get("spawn_swarm_agents")!.parameters.properties.agents.items.properties.model_slot.enum).toEqual(NESTED_READ_MODEL_SLOTS);
+    expect(nestedTools.get("spawn_agent")!.parameters.properties.tier.enum).toEqual(TIERS);
+    expect(nestedTools.get("spawn_swarm_agents")!.parameters.properties.defaults.properties.tier.enum).toEqual(TIERS);
+    expect(nestedTools.get("spawn_swarm_agents")!.parameters.properties.agents.items.properties.tier.enum).toEqual(TIERS);
 
     for (const ineligibleParent of [
       { ...parent, allowNestedReadAgents: false, metadata: { allowNestedReadAgents: true, allow_nested_read_agents: true } },
@@ -2450,31 +2591,31 @@ for (const [file, data] of [[field("Report file"), { ...marker, content: "Proces
       name: "writer-child",
       prompt: "do not admit",
       model_slot: "write-feature",
-    })).rejects.toThrow("requires a canonical read-* model_slot");
+    })).rejects.toThrow("requires a tier");
     await expect(nestedTools.get("spawn_agent")!.execute("legacy-read-tier", {
       name: "legacy-child",
       prompt: "do not admit",
       model_slot: "reading-fast",
-    })).rejects.toThrow("requires a canonical read-* model_slot");
+    })).rejects.toThrow("requires a tier");
     await expect(nestedTools.get("spawn_agent")!.execute("cwd-override", {
       name: "escaped-child",
       prompt: "do not admit",
       model_slot: "read-review",
       cwd: path.join(root, "elsewhere"),
-    })).rejects.toThrow("accepts only name, prompt, model_slot");
+    })).rejects.toThrow("accepts only name, prompt, tier");
     await expect(nestedTools.get("spawn_agent")!.execute("session-context-override", {
       name: "context-child",
       prompt: "do not admit",
       model_slot: "read-review",
       session_context: "lazy",
-    })).rejects.toThrow("accepts only name, prompt, model_slot");
+    })).rejects.toThrow("accepts only name, prompt, tier");
     await expect(nestedTools.get("spawn_swarm_agents")!.execute("invalid-swarm", {
       defaults: { model_slot: "read-review" },
       agents: [
         { name: "valid", prompt: "would be valid" },
         { name: "invalid", prompt: "must reject whole request", model_slot: "write-critical" },
       ],
-    })).rejects.toThrow("requires a canonical read-* model_slot");
+    })).rejects.toThrow("requires a tier");
     expect(harness.runReadAgentInProcess).not.toHaveBeenCalled();
 
     harness.runningReadAgents.get("session-test-session:writer")!.runId = "replacement-run";

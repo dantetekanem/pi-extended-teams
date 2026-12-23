@@ -206,7 +206,7 @@ async function runtimeOf(agentDir: string, sessionId: string): Promise<DurableAg
 }
 
 async function spawnAgent(host: { tools: Map<string, any> }, ctx: unknown, name = "reader", toolCallId = "call-1") {
-  return host.tools.get("durable_agents").execute(toolCallId, { action: "spawn", name, prompt: "Check the parser.", model_slot: "read-review" }, undefined, undefined, ctx);
+  return host.tools.get("durable_agents").execute(toolCallId, { action: "spawn", name, prompt: "Check the parser.", tier: "mid" }, undefined, undefined, ctx);
 }
 
 async function statusText(host: Host, ctx: unknown): Promise<string> {

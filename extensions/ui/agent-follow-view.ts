@@ -1,5 +1,6 @@
 import { Input, Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@mariozechner/pi-tui";
 import type { RunningReadAgent } from "../runtime/types";
+import { tierLabel } from "../../src/choice/tiers";
 import { initialContextUsage } from "../../src/utils/runtime";
 import { createFramePanelRowRenderer, framePanel, type FramePanelStyle } from "./frame";
 import { extractTextParts, formatAnimatedProgress, formatContextUsage, formatElapsed, formatModelLabel, sanitizePlainTuiLine, sanitizeTuiLine, sanitizeTuiText } from "./renderers";
@@ -605,7 +606,7 @@ export function createAgentFollowComponent(
         return cachedFrameLines.slice();
       }
       const model = formatModelLabel(agent.model, agent.thinking).replace(" · ", "/");
-      const slot = agent.modelSlot || "level inherited";
+      const slot = tierLabel(agent.modelSlot) || "tier inherited";
       const elapsed = formatElapsed(renderNow - agent.startedAt);
       const activity = isStopping
         ? "stopping"

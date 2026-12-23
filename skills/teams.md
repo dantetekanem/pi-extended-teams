@@ -19,8 +19,8 @@ If agents would otherwise be useful, stop and ask the user to turn off or finish
 
 - **The lead owns the result.** Keep scope, integration, cross-lane decisions, and final acceptance with the lead. Proactively delegate suitable execution lanes for substantial work with independent outcomes. Keep small or genuinely single-lane work lead-owned by default unless team-leader delegation is explicitly requested.
 - **Read agents multiply genuine independent coverage.** Use them for bounded investigation, review, testing, audits, and second opinions only when each lane returns distinct useful evidence.
-- **Edit agents own bounded execution.** Delegate substantive implementation lanes for substantial work with independent outcomes, or when the user explicitly requests team-leader delegation. Keep writers on isolated sub-outcomes and non-overlapping files. Use `write-system` for normal complex implementation, integration, or refactoring inside that lane; reserve `write-critical` for rare high-risk security, concurrency, recovery, migration, or data-integrity work. Neither tier allows broad cross-stack ownership. Edit agents must claim files before writing and report every changed path.
-- **Nested read helpers require explicit opt-in.** Only a depth-0 `write-feature` or `write-critical` spawn with `allow_nested_read_agents: true` receives restricted read-only spawn tools. It may use any canonical `read-*` tier and any helper count subject to global capacity; children report to that writer and cannot delegate. Read agents, depth-1 children, `write-patch`, and `write-system` remain denied.
+- **Edit agents own bounded execution.** Delegate substantive implementation lanes for substantial work with independent outcomes, or when the user explicitly requests team-leader delegation. Keep writers on isolated sub-outcomes and non-overlapping files. Pass `can_edit: true`. Use `high` for normal complex implementation, integration, or refactoring inside that lane; reserve `max` for rare high-risk security, concurrency, recovery, migration, or data-integrity work. Neither tier allows broad cross-stack ownership. Edit agents must claim files before writing and report every changed path.
+- **Nested read helpers require explicit opt-in.** Only a depth-0 `mid` or `max` spawn with `can_edit: true` and `allow_nested_read_agents: true` receives restricted read-only spawn tools. It may use any tier and any helper count subject to global capacity; children report to that writer and cannot delegate. Agents that only read, depth-1 children, and `fast` or `high` agents remain denied.
 
 ## Routing
 
@@ -39,11 +39,28 @@ Otherwise, before choosing delegation for substantial work:
 
 ## Default flow
 
-Use the routing policy above, then `spawn_agent` for one genuine helper lane or `spawn_swarm_agents` for a batch of independent lanes. The current Pi session is the implicit container; do not create or manage a separate team. Spawn by canonical `model_slot` intent tier only; never pass `role`, raw `model`, or `thinking` directly. `/agents-favorite-models` can map the eight tiers—`read-collect`, `read-review`, `read-analyze`, `read-critical`, `write-patch`, `write-feature`, `write-system`, and `write-critical`—to specific models and effort. Until a tier is configured, it uses the current lead-session model and thinking level. See `README.md` for tier-selection examples.
+Use the routing policy above, then `spawn_agent` for one genuine helper lane or `spawn_swarm_agents` for a batch of independent lanes. The current Pi session is the implicit container; do not create or manage a separate team. Spawn by `tier`, never by role, thinking level, or raw model id. An agent only reads unless you pass `can_edit: true`. Until a tier has a model, it uses the current lead-session model and thinking level; `/agents-tiers` configures them.
+
+| Tier | How hard the job is | With `can_edit: true` |
+| --- | --- | --- |
+| `fast` | Bounded facts, logs, inventories, or test output | A small, clear edit |
+| `mid` (default) | Focused review, verification, and test gaps | A bounded feature with a known design |
+| `high` | A root cause across connected evidence | An integration or refactor across parts |
+| `max` | Irreducible high-stakes security, architecture, or concurrency reasoning | High-risk security, concurrency, recovery, migration, or data-integrity work |
+
+### Choosing a model
+
+A tier can hold several models on different subscriptions, and the choice is yours for each agent. The latest "Agent choices" note in this conversation lists them, with what is left of each subscription and what went wrong before. A new note replaces the older one.
+
+- Leave `model` out to take the tier's first. Pass a name from the note, such as `model: "haiku"`, to choose another.
+- Spend quota that would otherwise expire unused, and avoid a subscription that runs out before it resets. Mix models across a large batch instead of putting it all on one subscription.
+- Keep the tier the job needs. Quota decides which model of a tier, never whether hard work goes to a weaker tier.
+- When a job is done again because an agent got it wrong or never started, pass that agent's name in `replaces`. This is how the note learns. Leave it out for next steps, reviews, and new work.
+- With no quota in the note, the models are paid by API key or unknown: choose by the job alone.
 
 ```text
 spawn_swarm_agents({
-  defaults: { model_slot: "read-review" },
+  defaults: { tier: "mid" },
   agents: [
     {
       name: "git-check",
@@ -82,7 +99,7 @@ Spawn one more focused helper when needed. The next read/edit pair is a generic 
 ```text
 spawn_agent({
   name: "docs-review",
-  model_slot: "read-review",
+  tier: "mid",
   prompt: `Mode: READ-ONLY
 Question: Does <docs-file> still use retired agent-tool names?
 Expected delta: Exact stale lines and replacements, or a bounded clean verdict.
@@ -99,7 +116,8 @@ Spawn an edit agent only for isolated work:
 ```text
 spawn_agent({
   name: "docs-fix",
-  model_slot: "write-patch",
+  tier: "fast",
+  can_edit: true,
   prompt: `Mode: EDIT-ALLOWED
 Question: Can <docs-file> be corrected to use only spawn_agent and spawn_swarm_agents?
 Expected delta: A minimal docs-only patch replacing the retired names team_create and task_assign.
@@ -116,7 +134,8 @@ For a bounded feature or critical writer that genuinely needs independent read e
 ```text
 spawn_agent({
   name: "parser-feature",
-  model_slot: "write-feature",
+  tier: "mid",
+  can_edit: true,
   allow_nested_read_agents: true,
   prompt: `Mode: EDIT-ALLOWED
 Question: Can parseConfig reject duplicate keys while preserving existing valid inputs?
@@ -160,8 +179,8 @@ Use the requested tier and bounded assignment, without preliminary implementatio
 
 Default lead tools:
 
-- `spawn_agent` — start one read or edit-allowed agent in the current Pi session using required `model_slot`; optional `session_context: "lazy"` exposes a filtered session snapshot for on-demand reference.
-- `spawn_swarm_agents` — start a batch of agents with optional shared `model_slot`, `session_context`, and `allow_nested_read_agents` defaults.
+- `spawn_agent` — start one agent in the current Pi session with a required `tier`, plus `model`, `can_edit`, and `replaces` when they apply; optional `session_context: "lazy"` exposes a filtered session snapshot for on-demand reference.
+- `spawn_swarm_agents` — start a batch of agents with optional shared `tier`, `model`, `can_edit`, `session_context`, and `allow_nested_read_agents` defaults.
 - `get_agent_status` — get one read-only snapshot of one or all owned active, queued, or recently completed agents.
 - `interrupt_teammate` — interrupt one active agent's currently running tool command while preserving the agent session, task context, and claims; the result may be pending for cooperative tools or delivery-only for tmux.
 - `stop_teammate` — explicitly stop one whole active agent when cancellation is requested.
@@ -194,7 +213,7 @@ Scope and retention are inherited unless overridden; old decisions are not reaut
 
 ## Context handoff contract
 
-Agents start in isolated sessions with their mission and a compact planned-peer snapshot. A batch snapshot includes all planned names, tiers, and the first 400 characters of each assignment, including queued peers. Put responsibility, file boundaries, and dependencies first; the snapshot is not proof of liveness or a substitute for the full handoff. A short prompt is not automatically a good prompt: omit irrelevant history, but include the intent and prior state needed to avoid repeating work or violating a decision.
+Agents start in isolated sessions with their mission and a compact planned-peer snapshot. A batch snapshot includes planned names and tiers, including queued peers, but not their briefs. Put relevant dependencies, file boundaries and safety constraints in the recipient’s own assignment. The snapshot is not proof of liveness. A short prompt is not automatically a good prompt: omit irrelevant history, but include the intent and prior state needed to avoid repeating work or violating a decision.
 
 Before writing the mission, make a context-selection pass over the active request and session:
 
@@ -247,7 +266,7 @@ Give every agent:
 - one bounded independent sub-outcome or question; for an explicit team-leader request with one substantive outcome, that may be the request's sole execution lane,
 - the compact context handoff card above,
 - relevant files, symbols, or search boundaries,
-- the right `model_slot` tier (`read-*` for read-only, `write-*` for edit-allowed),
+- the right `tier`, and `can_edit: true` only when it must change files,
 - the reusable report shape you want,
 - and verification expectations.
 
@@ -274,7 +293,7 @@ Good edit missions use the same card. The complete `docs-fix` and `parser-featur
 - Use `send_message` to contact a running peer or the coordinator named in your shared plan. Ask for missing facts, clarification, or additional help instead of guessing. Answer questions with `reply_to` set to the received message ID.
 - For a blocking question, set `wait_for_reply: true`; `timeout_seconds` defaults to 60 and is capped at 60. The tool suspends without polling and resumes on the matching reply or timeout. After timeout, continue independent work within scope; report blocked if the answer is essential. Silence is not permission. Use `read_inbox` when notified of other messages.
 - Never sleep, busy-wait, or poll. An opted-in nested parent may use one `get_agent_status` snapshot when current child status is needed, but must not call it repeatedly.
-- Unless you are an explicitly opted-in depth-0 `write-feature` / `write-critical` writer, you cannot spawn other agents; ask the lead with `send_message`.
-- If opted in, use only the restricted status and spawn tools for depth-1 read helpers within your lane. Any canonical `read-*` tier and helper count is allowed subject to global capacity; children report to you and cannot delegate. Give each child the same Context handoff contract because it does not inherit your conversation or implementation context.
+- Unless you are an explicitly opted-in depth-0 `mid` or `max` agent that can edit, you cannot spawn other agents; ask the lead with `send_message`.
+- If opted in, use only the restricted status and spawn tools for depth-1 read helpers within your lane. Any tier and helper count is allowed subject to global capacity; children report to you and cannot delegate. Give each child the same Context handoff contract because it does not inherit your conversation or implementation context.
 - Read agents: investigate, report, and stop.
 - Edit agents: claim files before editing, release claims when done, and call `report_and_exit` with your final report.

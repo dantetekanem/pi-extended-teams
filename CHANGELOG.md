@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+## [2.10.0] - 2026-12-22
+
+### Added
+
+- Put several models in one tier, across subscriptions and API keys. The main agent picks one per spawn with `model`, and a batch can mix them. `/agents-tiers` configures them.
+- Tell the main agent what is left of each subscription, how fast it is being used, what outside programs cannot do, and which models failed before, in a short note added only when it changes. Quota comes from an optional `quota.command`. No model is called for any of it.
+- Save one line per finished agent under `~/.pi/agent/pi-extended-teams/choices/`, without names, prompts, paths, or reports. It stays on the computer.
+- `replaces` on spawns names an earlier agent whose job is done again.
+- `PI_EXTENDED_TEAMS_DIR` keeps global settings and saved choices in another folder.
+- Run agents on Google Antigravity's own `agy` CLI on macOS with a profile of kind `agy`. It uses your Antigravity sign-in, checks the model and effort before sending the assignment, and refuses to fall back to another one. See `docs/external-harnesses.md`.
+
+### Changed
+
+- Four tiers (`fast`, `mid`, `high`, `max`) and `can_edit` replace the eight `read-*` and `write-*` names in the spawn tools, `durable_agents`, and every screen. Existing `favoriteModels` settings keep working, and extensions can still pass `model_slot`.
+- `/agents-favorite-models` opens the tiers screen once a tier is saved.
+- Native agents start with only their assignment, working directory, role and safety rules, and tools. They no longer get the text of `AGENTS.md` or `SYSTEM.md`, the skill catalog, or startup messages from other extensions, so put the project rules an agent needs in its prompt. Trusted hosts that call `registerNativeChildPolicy` still supply their own instructions.
+- Agents in a group see each other's names and tiers, and no longer the start of each other's assignments.
+
 ## [2.9.0] - 2026-12-08
 
 ### Added

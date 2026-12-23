@@ -25,7 +25,7 @@ import { createAgentCommunicationTools, formatRepairRequest, type SubmittedAgent
 import { registerSpawnedAgentCommunicationGuard, SPAWNED_AGENT_COMMUNICATION_GUIDANCE, USER_INTERACTION_TOOLS } from "../tools/spawned-agent-policy";
 import { requireWriteAgentTeam } from "../team/roster";
 import { isPiPromptPlanningMember, shouldSuppressLeadReportInjection } from "../../src/utils/workflow-metadata";
-import { canonicalPersistedModelSlot, loadSettings, requireFavoriteModelLevel } from "../../src/utils/settings";
+import { canonicalPersistedModelSlot, loadSettings, isTierModel, requireFavoriteModelLevel, roleForFavoriteModelSlot, type FavoriteModelSlot } from "../../src/utils/settings";
 import { parseQualifiedModel } from "../../src/utils/model-resolution";
 import { closePersistedRecipient } from "../team/recipient-closure";
 import { generateExtensionInstanceId, generateLifecycleRunId, withLifecycleTombstoneLock } from "../../src/utils/lifecycle-tombstone";
@@ -141,6 +141,8 @@ export interface RunReadAgentOptions {
   pendingChildController?: PendingChildController;
   loadCheckOperations?: CheckRunnerOptions["loadOperations"];
   beginCostRun?(rootSessionId: string, teamName: string, lifecycleRunId: string): CostRun;
+  /** Told once a run has ended, whoever ran it. */
+  onRunEnded?(member: Member, end: { startedAt: number; ended: "finished" | "failed" | "stopped"; tokens: number | null }, modelId?: string): void;
 }
 
 function pushReadAgentEvent(agent: RunningReadAgent, text: string): void {
@@ -657,8 +659,9 @@ async function ensureReadHelperCompletionMessages(
 
 function assertMemberUsesConfiguredLevel(member: Member): void {
   const settings = loadSettings({ projectDir: member.cwd });
-  const level = requireFavoriteModelLevel(settings, member.modelSlot);
   const role = member.role || "read";
+  if (isTierModel(settings, member.modelSlot, member.model, member.thinking) && role === roleForFavoriteModelSlot(member.modelSlot as FavoriteModelSlot)) return;
+  const level = requireFavoriteModelLevel(settings, member.modelSlot);
   if (role !== level.role) {
     throw new Error(`Agent ${member.name} level ${level.slot} resolves to role ${level.role}, not ${role}. Spawn agents by level only.`);
   }
@@ -721,7 +724,14 @@ export async function runReadAgentInProcess(
     startupState: "pending",
     sessionCreation,
     teardownState: "active",
-    onCostSettled: () => costRun?.settle(costSnapshot, costOutcome),
+    onCostSettled: () => {
+      costRun?.settle(costSnapshot, costOutcome);
+      options.onRunEnded?.(member, {
+        startedAt: state.startedAt,
+        ended: costOutcome === "completed" ? "finished" : costOutcome === "failed" ? "failed" : "stopped",
+        tokens: costSnapshot?.telemetry?.entries.reduce((sum, entry) => sum + (entry.message?.usage?.output ?? 0), 0) ?? null,
+      });
+    },
   };
   let sessionCreationSettled = false;
   const settleSessionCreation = (session: AgentSession | undefined): void => {
@@ -1086,10 +1096,10 @@ export async function runReadAgentInProcess(
           ? [`You are a depth-1 read helper requested by '${member.requestedBy}'. Your report_and_exit deliverable goes to that requesting writer; the lead receives only a classified completion notice. You cannot delegate.`]
           : nestedReadDelegationEnabled
             ? [
-                "This opted-in depth-0 write-feature/write-critical run may use restricted spawn_agent or spawn_swarm_agents for depth-1 read-only helpers. Choose any canonical read-* tier and any helper count, subject to the team's global read capacity and queue. Children report to you and cannot delegate.",
-                "Use spawn_agent with only name (optional), prompt, and model_slot. Use spawn_swarm_agents with optional defaults.model_slot plus agents using only name (optional), prompt, and model_slot.",
+                "You may use restricted spawn_agent or spawn_swarm_agents for depth-1 read-only helpers. Choose any tier and any helper count, subject to the team's global read capacity and queue. Children report to you and cannot delegate.",
+                "Use spawn_agent with only name (optional), prompt, and tier. Use spawn_swarm_agents with optional defaults.tier plus agents using only name (optional), prompt, and tier.",
                 "When waiting on children, end your turn without calling report_and_exit; each child report resumes you automatically. One get_agent_status snapshot is allowed when current status is needed, but never call it repeatedly.",
-                "Do not request write tiers, cwd/team overrides, metadata, replacement of an active/queued name, or delegation outside your assigned scope.",
+                "Do not request edit permission, cwd/team overrides, metadata, replacement of an active/queued name, or delegation outside your assigned scope.",
               ]
             : ["You cannot spawn or create other agents. If another agent is needed, use send_message to ask team-lead; only the lead decides and performs the spawn."]),
         "NEVER sleep, busy-wait, or poll. Do not use bash sleep, while-true, or any wait/poll loop. The extension wakes you when messages arrive.",
@@ -1115,12 +1125,19 @@ export async function runReadAgentInProcess(
       projectTrusted: resourcePlan!.trust.projectTrusted,
     });
     const nativeExtensions = createNativeExtensionFactories(piRuntimeApi, resourcePlan?.extensionPaths ?? []);
+    // Selected extensions supply tools, not the lead's persona, memories or startup messages.
+    // A registered host policy owns its child-specific system instructions and guards instead.
+    const childSystemPrompt = [...rolePrompt, `Working directory: ${member.cwd}`].join("\n\n");
+    const isolatePrompt: ExtensionFactory = pi => {
+      pi.on("before_agent_start", () => ({ systemPrompt: childSystemPrompt }));
+    };
     const loader = prepared?.resourceLoader ?? new DefaultResourceLoader({
       eventBus: childEventBus, cwd: member.cwd, agentDir, settingsManager: childSettingsManager,
       noExtensions: true, additionalExtensionPaths: [...resourcePlan!.extensionPaths],
       // Named builtin descriptors exist only on capable hosts; legacy SDK types accept functions only.
-      extensionFactories: [...mandatoryFactories, ...nativeExtensions] as ExtensionFactory[],
-      noSkills: false, appendSystemPrompt: rolePrompt,
+      extensionFactories: [...mandatoryFactories, ...nativeExtensions, isolatePrompt] as ExtensionFactory[],
+      noContextFiles: true, systemPrompt: childSystemPrompt, appendSystemPrompt: [],
+      noSkills: false, // Keep explicitly requested skills available without advertising their catalog.
     });
     if (!prepared) await loader.reload();
 
@@ -1270,9 +1287,25 @@ export async function runReadAgentInProcess(
     // Guard the request boundary too: older Agent loops have no turn-stop hook.
     if (session.agent) {
       const previous = session.agent.transformContext;
+      let initialRequest = true;
       session.agent.transformContext = async (messages, signal) => {
         if (submittedFinalReport) throw new Error("Agent already submitted its final report.");
-        return previous ? previous(messages, signal) : messages;
+        const result = previous ? await previous(messages, signal) : messages;
+        if (prepared) return result;
+        // Project the startup prefix on replay too, or the next tool turn would bring it back.
+        const firstReply = initialRequest ? -1 : result.findIndex(message => message.role === "assistant");
+        const startup = firstReply < 0 ? result : result.slice(0, firstReply);
+        const assignment = startup.find(message => message.role === "user" && (
+          message.content === prompt || (Array.isArray(message.content) && message.content.length === 1 &&
+            message.content[0].type === "text" && message.content[0].text === prompt)
+        ));
+        if (!assignment) {
+          if (!initialRequest) return result; // The SDK may have compacted the initial exchange.
+          throw new Error("Child startup context did not contain the assigned brief.");
+        }
+        initialRequest = false;
+        // Newer SDKs carry the tool declarations in a system message, older ones separately.
+        return [...startup.filter(message => String(message.role) === "system"), assignment, ...result.slice(startup.length)];
       };
     }
     // Hosts capture these public hooks when a prompt starts. Never abort from the reporting tool.
@@ -1527,7 +1560,7 @@ export async function runReadAgentInProcess(
       const initialWakeGeneration = readAgentWakeGeneration(state);
       const initialOperation = await runReadAgentSessionOperation(
         state,
-        () => session.prompt(prompt, { source: "extension" as any }),
+        () => session.prompt(prompt, { source: "extension" as any, expandPromptTemplates: false }),
       );
       refreshReadAgentStats(state, session);
       if (initialOperation.interrupted) {

@@ -10,11 +10,11 @@ pi-extended-teams runs agents inside Pi, with four configurable tiers and a live
 
 - Put several models in each of four tiers, from any subscription or API key. The main agent picks one for each job. It sees what is left of each subscription, how fast it is being used, and which models failed before. That history stays on your computer, and no model is called to make it.
 
-- Run Claude Code, OpenCode, Amp, or Codex through optional global profiles. Add a profile to a tier; the CLI controls its own model, effort, and permissions.
+- Run Claude Code, OpenCode, Amp, Codex, or Antigravity (macOS) through optional global profiles. Add a profile to a tier; the CLI controls its own model, effort, and permissions.
 
 - Let a native Pi writer call in specialists. A `mid` or `max` agent that can edit can spawn read helpers when explicitly enabled. Helpers can use Pi or an external harness, report to that writer, and cannot delegate further.
 
-- Direct agent-to-agent messaging lets readers send findings straight to writers. Spawned groups receive a shared assignment snapshot, and native Pi agents can wait up to 60 seconds for a clarification reply without polling.
+- Direct agent-to-agent messaging lets readers send findings straight to writers. Spawned groups receive a list of their members and tiers, and native Pi agents can wait up to 60 seconds for a clarification reply without polling.
 
 - Follow native Pi agents from the editor. The activity card shows progress, tier, model, elapsed time, and context usage. Down opens the transcript, with theme-aware panels, configurable colors, and expandable tool results. External agents appear in the activity view; inside Herdr, `h` focuses their pane.
 
